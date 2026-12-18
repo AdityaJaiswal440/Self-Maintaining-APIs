@@ -1,126 +1,117 @@
-# Self-Maintaining APIs
+# Patchwright — Self-Maintaining APIs
 
-**A neutral, verification-first API maintenance system that turns upstream vendor API changes into version-scoped, blast-radius-gated, multi-layer-verified Pull Requests — before production integrations break.**
+**Dependabot opens a PR when the version changes. Patchwright opens a *verified* PR when the API's behavior changes.**
 
-> Built in response to Y Combinator's Fall 2026 Request for Startups: [**"Self-Maintaining APIs"**](https://www.ycombinator.com/rfs#self-maintaining-apis) by Harsha Gaddipati.
+> **Core Thesis:** *Deterministic First, Agentic Second, Fail-Closed Always.*
+> Built in response to Y Combinator's Fall 2026 Request for Startups (#13): [**"Self-Maintaining APIs"**](https://www.ycombinator.com/rfs#self-maintaining-apis) by Harsha Gaddipati.
+> Full technical specification: [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md)
 
-![status](https://img.shields.io/badge/status-active%20development-amber)
-![python](https://img.shields.io/badge/python-3.12%2B-blue)
-![stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20Pydantic-009688)
-
----
-
-## Why This Exists
-
-Across API ecosystems, lifecycle communication between upstream providers and downstream consumers is broken:
-- Breaking changes ship with minimal visibility, and changelogs rarely get read until production breaks.
-- Useful capabilities launch quietly and go un-adopted.
-- At enterprise scale (e.g., AWS), unnoticed external API and package changes account for significant avoidable service downtime.
-
-Agentic coding tools normalized automated PR workflows, proving codebase write-access is no longer the primary blocker. **The missing layer is accuracy, blast-radius judgment, and contract-level verification** connecting upstream API diffs to downstream customer repositories.
+![status](https://img.shields.io/badge/status-v0.1.0--alpha%20(spec%20%2B%20scaffold)-amber)
+![python](https://img.shields.io/badge/python-3.11%2B-blue)
+![stack](https://img.shields.io/badge/engine-libcst%20%2B%20tree--sitter%20%2B%20Pydantic%20v2-009688)
 
 ---
 
-## Distribution Architecture: Hybrid Model (Model C)
+## Why Patchwright Exists
 
-Pure vendor bots create adoption friction and incentive misalignment; pure third-party scrapers suffer from fragile changelog parsing. This project targets a **Hybrid Architecture (Model C)**:
+API lifecycle communication is broken: breaking changes ship in prose changelogs developers rarely read, causing avoidable production downtime, while automated code-editing agents alone cannot be trusted without strict verification.
 
-| Dimension | Model A: Per-Provider Bot | Model B: Neutral Scraper | **Model C: Hybrid (Target)** |
+Calling an LLM to rewrite an API call is commoditized. **Patchwright's defensibility sits in three places:**
+1. **Authoritative, version-scoped `ChangeSpec` bundles** — deterministic OpenAPI diffs (`oasdiff` + embedded per-operation JSON Schemas) paired with curated SDK codemod rules, PEP 440 SDK range checks, and ISO-date API version pins (`Stripe-Version`, `X-API-Version`).
+2. **Blast-radius gating before code synthesis** — knowing when *not* to open an Auto-PR. Cross-boundary protocol transitions (such as Stripe `Charges → PaymentIntents`, which require frontend tokenization and 3DS/webhook state-machine changes) are unconditionally suppressed to a **Guided Issue** with 0 LLM tokens.
+3. **Dual-venv 3-layer verification against the Mocked CI Illusion** — unit tests often pass broken code (stale mocks) or fail valid migrations (mock assertions expecting deprecated parameters). Patchwright verifies patches statically (`ruff`, `pyright`), behaviorally in an isolated `--network none` sandbox with `StaleMockDiagnosis`, and at the contract layer (`inspect.signature` + `Unpack[TypedDict]` + OpenAPI JSON Schema + recorded HTTP).
+
+---
+
+## Architecture Overview (v1.1 Spec)
+
+```text
+Upstream (Build-Time)                  Customer CI Runner Host / Air-Gapped Host
+─────────────────────                  ─────────────────────────────────────────
+OpenAPI Specs + SDK Notes              Phase A (Env Prep): base-venv + target-venv (uv)
+         │                                       │
+         ▼                                       ▼
+  oasdiff + Rule Compiler              Phase B (Engine, composite GitHub Action / CLI):
+  (human-reviewed rules,                 1. Load & verify signed ChangeSpec (SHA-256 / Ed25519)
+   $ref-flattened schemas)               2. Scope SDK semver & ISO-date API pins
+         │                               3. Discover calls (aliases, 2-hop wrappers, raw HTTP, kwargs)
+         ▼                               4. Blast-radius gate:
+  registry/*.json ─────────────────────────▶ • Cross-boundary / low-conf ──▶ Guided Issue (0 edits)
+                                             • Self-contained breaking   ──▶ PatchPlan + sync
+                                               (Tier-A libcst 0-tok; Tier-B StructuredEditList
+                                                bounded by authorized_spans + old_text_sha256)
+                                                 │
+                                                 ▼
+                                         Phase C (3-Gate Verification, L2 Docker --network none):
+                                           • L1 Static: ruff + pyright (target-venv)
+                                           • L2 Behavioral: pytest base (base-venv) vs patched
+                                             + StaleMockDiagnosis (STALE_MOCK | CODE_BROKEN | BASE_BROKEN)
+                                           • L3 Contract: signature + Unpack[TypedDict] + OpenAPI schema
+                                             + recorded HTTP (uncovered sites downgrade to Guided Issue)
+                                           • Eval Hook: Draft PR only if nondeterministic without evals
+                                                 │
+                                                 ▼
+                                         Batched, idempotent GitHub PR / Draft PR / Guided Issue
+```
+
+See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, including Pydantic v2 schemas, state machine invariants, 3-tier LLM Gateway (`vLLM` local / Gemini Flash free tier / Frontier reference), token packing, and STRIDE threat model.
+
+---
+
+## v1 Scope & Boundary Matrix
+
+| Outcome | Meaning | OpenAI Python SDK Examples | Stripe Python SDK Examples |
 |---|---|---|---|
-| **Mechanism** | Vendor-owned bot per API | Single neutral bot scraping docs | **Neutral customer-side runtime + Vendor-published `ChangeSpec` registry** |
-| **Upstream Accuracy** | High | Low / fragile | **High** (authoritative OpenAPI/SDK diffs) |
-| **Adoption & Trust** | Low (10+ write-access bots) | High (single integration) | **High** (single CI/App integration + zero external code retention) |
-| **Incentive Alignment** | Skewed toward aggressive deprecations | Aligned with customer uptime | **Aligned with both stability and safe migration velocity** |
+| **Auto-PR** | Deterministic or tightly bounded backend change verified across L1/L2/L3 | `openai.ChatCompletion.create` → `client.chat.completions.create` (`v0 → v1`); `openai.api_key` → `OpenAI(...)`; `max_tokens` → `max_completion_tokens`; `openai.error.RateLimitError` → `openai.RateLimitError` | Deprecated kwarg renames; single-module `stripe.api_key` → `StripeClient`; backend-only `Stripe-Version` pin bump |
+| **Draft Auto-PR** | Mechanically valid, behaviorally unverifiable without evals | Retired model-ID swap when `.patchwright/evals.yaml` is absent (`PASS_DRAFT_ONLY`) | — |
+| **Guided Issue** | **No code edit** — cross-boundary coupling or low confidence | Assistants → Responses paradigm shifts; untraceable runtime config model names | **`Charges → PaymentIntents`** (`tok_...` frontend, `requires_action`/3DS webhooks, `ch_...` DB columns); `Sources → PaymentMethods` |
+| **Skip** | Repo outside affected SDK/API-pin range or 0 matching call sites | Pinned `openai<1` for `>=1.40` spec | No `stripe` dependency, safe API pin, or 0 call sites |
 
 ---
 
-## Core System Architecture (6 Subsystems)
+## How Patchwright Compares
 
-Moving beyond a naive single-file LLM wrapper requires six deterministic and agentic subsystems:
-
-```text
-  Upstream Specs (OpenAPI / SDK Diffs / Sunset Headers)
-                         │
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 1. Normalized ChangeSpec Contract                    │
-  │    Symbol/endpoint deltas, semver & pinned-version   │
-  │    bounds, mandatory_breaking vs. optional_feature   │
-  └──────────────────────┬───────────────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 2. Context-Aware Usage & Version Discovery           │
-  │    Cross-file wrappers, aliases, raw HTTP, lockfiles │
-  │    & pinned API-version headers (avoid false alarms) │
-  └──────────────────────┬───────────────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 3. Blast-Radius Classifier                           │
-  │    • Deterministic delta ──▶ Batched Auto-PR         │
-  │    • Cross-boundary/protocol shift ──▶ Guided Issue  │
-  └──────────────────────┬───────────────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 4. Semantic Patch Synthesis                          │
-  │    CST/AST diff-scoped edits + coordinated updates   │
-  │    across wrappers, types, and test fixtures         │
-  └──────────────────────┬───────────────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 5. Multi-Layer Verification Pipeline (Core Moat)     │
-  │    Gate 1: Static (AST, linter, mypy/pyright/tsc)    │
-  │    Gate 2: Behavioral (CI tests + stale-mock triage) │
-  │    Gate 3: Contract / Sandbox (OpenAPI / replay)     │
-  └──────────────────────┬───────────────────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────────────────┐
-  │ 6. Security, Privacy & Delivery Hygiene              │
-  │    Customer-side CI / ZDR execution, 1 coherent PR   │
-  │    per logical migration, passive feature digests    │
-  └──────────────────────────────────────────────────────┘
-```
-
-### Engineering Safeguards Against Production Failure Modes
-
-- **The "Mocked CI" Illusion:** Test suites often mock external APIs using static fixtures from the *old* contract. Verification must distinguish true logic regressions from stale mock assertions (e.g., mocks expecting a removed `source=` parameter) and cross-check serialized payloads against updated OpenAPI schemas or vendor sandboxes.
-- **Cross-Boundary Migration Gating:** Backend-only rewriting fails for protocol-level transitions (e.g., Stripe `Charges → PaymentIntents`, which requires frontend tokenization changes and webhook `requires_action` / 3DS handling). High blast-radius changes suppress auto-PRs and open a **Guided Migration Issue / Draft** with full call-site traces instead.
-- **Anti-Fatigue PR Hygiene:** Outage-preventing breaking changes trigger batched auto-PRs (one coherent PR per logical migration, never one PR per call site); non-breaking feature launches are separated into opt-in digests.
-- **LLM Wedge Paradox:** Deterministic updates like retired model IDs or parameter renames are safe auto-PR candidates, while behavior-altering model swaps require task-level eval gates.
+| Tool | What It Tracks | Verification Depth | Blast-Radius Awareness |
+|---|---|---|---|
+| **Dependabot / Renovate** | Package version bumps in lockfiles/manifests | Relies on existing repo CI only | None |
+| **OpenRewrite / Codemods** | Static AST/CST syntactic rules | Compilation / formatting only | None (applies rules blindly) |
+| **Vendor Migration Scripts** (e.g. `openai migrate`) | Single vendor, single upgrade path | Best-effort syntax rewrite; no contract/mock triage | None |
+| **Patchwright** | **Upstream API behavioral & contract diffs (`ChangeSpec`)** | **L1 Static + L2 Dual-Venv Behavioral (`StaleMockDiagnosis`) + L3 Schema/Contract** | **Hard-gates cross-boundary migrations to Guided Issues** |
 
 ---
 
-## Current Repository Status
+## Benchmark & Evaluation Design (Target Proof Bar)
 
-> **Current stage:** Clean project scaffold initialized from scratch (`v0.1.0`). Core typed schemas, FastAPI entrypoint, configuration loader, and pipeline stage interfaces are in place; subsystem implementations are being built iteratively.
+Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
-### Project Structure
+| Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
+|---|---|---|---|
+| Source code egress | **0 bytes** | Secret-scrubbed AST slices | Secret-scrubbed AST slices |
+| Pass@1 — Dev (20) / Holdout (8) | *pending Week 4 run* | *pending Week 4 run* | *pending Week 4 run* |
+| Unsafe Auto-PR Escape Rate (Dev / Holdout) | *target: 0% / 0%* | *target: 0% / 0%* | *target: 0% / 0%* |
+| Stale-mock detection accuracy | *pending Week 4 run* | *pending Week 4 run* | *pending Week 4 run* |
+| Cost / PR | `$0` | `$0` | *target: ≤ $0.30* |
 
-```text
-Self-Maintaining-APIs/
-├── backend/
-│   ├── __init__.py
-│   ├── app.py               # FastAPI service (/health, /)
-│   ├── config.py            # Environment & runtime settings
-│   └── pipeline/
-│       ├── __init__.py
-│       ├── models.py        # Pydantic schemas (ChangelogEntry, ChangeRecord, CallSite, PatchPlan, PullRequestResult)
-│       ├── detect.py        # Stage 1 interface: ChangeSpec / changelog extraction
-│       ├── scan.py          # Stage 2 interface: AST & codebase impact analysis
-│       ├── fix.py           # Stage 3 interface: Semantic patch synthesis
-│       └── ship.py          # Stage 4 interface: Verification & PR automation
-├── frontend/
-│   └── index.html           # Dashboard UI placeholder
-├── tests/
-│   └── test_pipeline.py     # Scaffold unit tests
-├── .env.example
-├── .gitignore
-├── requirements.txt
-└── README.md
-```
+*(All benchmark cells remain marked pending until generated automatically from immutable `runs/` artifacts by `patchwright bench`.)*
 
 ---
 
-## Local Setup
+## Honest Scope & Current Repository Status
+
+### Current Status (`v0.1.0-alpha.1`)
+This repository currently contains:
+- The complete [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) system specification (post-audit remediation of P0/P1 findings).
+- An initial Python FastAPI/Pydantic project scaffold (`backend/`, `frontend/`, `tests/`) with passing smoke tests (`pytest`).
+- **Not yet implemented:** the `src/patchwright/` CLI package, `pyproject.toml`/`uv.lock`, `libcst` codemods, dual-venv L1/L2/L3 verification runners, `Dockerfile` / `docker/sandbox.Dockerfile`, and container packages (`ghcr.io`). Migration from the initial `backend/` scaffold to `src/patchwright/` starts in Week 1 of [Section 12](./ARCHITECTURE.md#section-12-4-week-solo-execution-roadmap--founder-hiring-proof-bar).
+
+### Explicit v1 Limitations
+- **Python only** in v1 (TypeScript/Node via `tree-sitter` is reserved for v2 behind `LanguageAdapter`).
+- **Two vendors** (`stripe`, `openai`) in v1; no Azure OpenAI client quirks, Stripe Connect onboarding, or IaC/Terraform migrations.
+- **Isolation boundary:** v1 L2 sandboxing uses hardened Docker (`--network none`, `--read-only`, `--cap-drop ALL`, non-root) inside ephemeral CI runner VMs—designed for customer/internal repos, not multi-tenant execution of kernel-exploit-grade untrusted code (`gVisor`/`Firecracker` microVMs are scoped for v2).
+
+---
+
+## Current Quickstart (v0.1.0-alpha.1 Scaffold)
 
 ```bash
 python3 -m venv .venv
@@ -128,28 +119,12 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 
+pytest
 uvicorn backend.app:app --reload
 ```
-
-Run tests:
-
-```bash
-pytest
-```
-
----
-
-## Roadmap
-
-- [ ] **ChangeSpec & Diff Engine:** Authoritative OpenAPI/SDK diff normalization with semver and pinned API-version applicability bounds.
-- [ ] **Cross-File Python Discovery:** Resolve import aliases, internal service wrappers, raw HTTP clients, lockfiles, and pinned version headers.
-- [ ] **Blast-Radius Router:** Deterministic classification separating Auto-PR migrations from Guided Migration Issues.
-- [ ] **CST-Scoped Semantic Patcher:** Multi-file diff synthesis preserving comments, docstrings, and formatting alongside test fixture updates.
-- [ ] **3-Gate Verification Runner:** Static checks (`ruff` / `mypy`), `pytest` with stale-mock detection, and OpenAPI/sandbox payload contract validation.
-- [ ] **CI / GitHub App Delivery:** Batched PR generation with attached verification logs and zero external source-code retention.
 
 ---
 
 ## Acknowledgements
 
-- Thesis inspired by Harsha Gaddipati's Y Combinator RFS: [**Self-Maintaining APIs**](https://www.ycombinator.com/rfs#self-maintaining-apis).
+- Thesis inspired by Harsha Gaddipati's Y Combinator Fall 2026 RFS: [**Self-Maintaining APIs**](https://www.ycombinator.com/rfs#self-maintaining-apis).
