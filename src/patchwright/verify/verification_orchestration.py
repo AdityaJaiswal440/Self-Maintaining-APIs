@@ -1,14 +1,16 @@
 """Coordinates verification of one migration. Only L1 exists today; L2 and L3 slot in after it."""
 
 import hashlib
+import json
+import shutil
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 
 from patchwright.schemas.models import MigrationResult, Strict
-from patchwright.verify.l1 import L1Result, run_l1
-from patchwright.verify.utils import EnvPrepError, prepare_environments
+from patchwright.verify.env_prep import EnvPrepError, prepare_environments
+from patchwright.verify.l1_static import L1Result, run_l1
 
 DEFAULT_WORK_DIR = Path.home() / ".cache" / "patchwright"
 
@@ -58,8 +60,30 @@ def make_run_dir(work_dir: Path, patched_repo: Path, spec_id: str) -> Path:
     return run_dir
 
 
+def _mirror_artifacts(
+    *,
+    verify_dir: Path,
+    artifact_dir: Path | None,
+    result: VerificationResult,
+) -> None:
+    """Copy install logs and L1 verdict into runs/<run_id>/ when an orchestrator run dir is given."""
+    if artifact_dir is None:
+        return
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    install_log = verify_dir / "install.log"
+    if install_log.is_file():
+        shutil.copy2(install_log, artifact_dir / "install.log")
+    (artifact_dir / "l1_verification.json").write_text(
+        json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def verification_orchestration(
-    migration: MigrationResult, work_dir: Path | None = None
+    migration: MigrationResult,
+    work_dir: Path | None = None,
+    *,
+    artifact_dir: Path | None = None,
 ) -> VerificationResult:
     """Prepare base-venv and target-venv, run L1 and return a structured result."""
     base_repo, patched_repo = migration.base_repo.resolve(), migration.patched_repo.resolve()
@@ -74,7 +98,9 @@ def verification_orchestration(
     try:
         envs = prepare_environments(base_repo, run_dir, spec)
     except EnvPrepError as error:
-        return VerificationResult(**common, status="ENV_FAILED", error=str(error))
+        res = VerificationResult(**common, status="ENV_FAILED", error=str(error))
+        _mirror_artifacts(verify_dir=run_dir, artifact_dir=artifact_dir, result=res)
+        return res
 
     l1 = run_l1(
         base_repo,
@@ -85,7 +111,7 @@ def verification_orchestration(
         envs.target_python,
     )
 
-    return VerificationResult(
+    res = VerificationResult(
         **common,
         status="L1_PASS" if l1.ok else "L1_FAIL",
         l1=l1,
@@ -93,3 +119,5 @@ def verification_orchestration(
         target_sdk_resolved=envs.target_sdk_resolved,
         warnings=envs.warnings,
     )
+    _mirror_artifacts(verify_dir=run_dir, artifact_dir=artifact_dir, result=res)
+    return res

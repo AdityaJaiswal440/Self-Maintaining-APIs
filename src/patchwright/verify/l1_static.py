@@ -233,7 +233,7 @@ def parse(path: Path) -> ast.Module | None:
 
 def module_name(file: str) -> str:
     parts = list(Path(file).with_suffix("").parts)
-    if parts[0] == "src":
+    if parts and parts[0] == "src":
         parts = parts[1:]
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
@@ -249,10 +249,11 @@ def imported_modules(tree: ast.Module, file: str) -> set[str]:
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            prefix = package[: len(package) - node.level + 1] if node.level else []
+            prefix = package[: max(0, len(package) - node.level + 1)] if node.level else []
             source = ".".join([*prefix, *([node.module] if node.module else [])])
-            modules.add(source)
-            modules.update(f"{source}.{alias.name}" for alias in node.names)
+            if source:
+                modules.add(source)
+                modules.update(f"{source}.{alias.name}" for alias in node.names)
     return modules
 
 
@@ -274,8 +275,24 @@ def dotted_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
     return None
 
 
+def _is_mock_target_call(func: ast.expr) -> bool:
+    """Return True if call targets mock.patch / mocker.patch / monkeypatch.setattr / import_module."""
+    if isinstance(func, ast.Name):
+        return func.id in {"patch", "setattr", "import_module"}
+    if isinstance(func, ast.Attribute):
+        if func.attr in {"patch", "setattr", "import_module"}:
+            return True
+        if (
+            func.attr == "object"
+            and isinstance(func.value, ast.Attribute | ast.Name)
+            and getattr(func.value, "id", getattr(func.value, "attr", None)) == "patch"
+        ):
+            return True
+    return False
+
+
 def used_symbols(tree: ast.Module) -> list[tuple[str, int]]:
-    """Alias-resolved names, plus strings so that `mock.patch("openai.X")` targets are seen."""
+    """Alias-resolved AST symbols plus mock-patch string targets (excluding docstrings/logs)."""
     aliases: dict[str, str] = {}
     symbols: list[tuple[str, int]] = []
     for node in ast.walk(tree):
@@ -291,8 +308,17 @@ def used_symbols(tree: ast.Module) -> list[tuple[str, int]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Name, ast.Attribute)) and (name := dotted_name(node, aliases)):
             symbols.append((name, node.lineno))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            symbols.append((node.value, node.lineno))
+        elif isinstance(node, ast.Call) and _is_mock_target_call(node.func):
+            for arg in node.args[:1]:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    symbols.append((arg.value, arg.lineno))
+            for kw in node.keywords:
+                if (
+                    kw.arg in {"target", "name"}
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    symbols.append((kw.value.value, kw.value.lineno))
     return symbols
 
 

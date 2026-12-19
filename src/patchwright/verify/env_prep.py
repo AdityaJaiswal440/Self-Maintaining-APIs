@@ -4,8 +4,10 @@ This is the only verification step that may reach a package index. Wheels only, 
 package build scripts run outside the sandbox.
 """
 
+import json
 import os
 import subprocess
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -88,8 +90,88 @@ def freeze(python: Path, repo: Path, log_path: Path) -> list[str]:
     ).splitlines()
 
 
+def _export_poetry_lock(lock_path: Path, output: Path) -> Path:
+    """Read-only export of pinned packages from poetry.lock."""
+    try:
+        data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise EnvPrepError(f"Invalid poetry.lock: {error}") from error
+    packages = data.get("package")
+    if not isinstance(packages, list) or not packages:
+        raise EnvPrepError("poetry.lock contains no resolved packages")
+    lines: list[str] = []
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        source = pkg.get("source")
+        if isinstance(source, dict) and source.get("type") in {"directory", "file"}:
+            raise EnvPrepError(f"Local path dependencies are not supported in poetry.lock: {pkg.get('name')}")
+        name, version = pkg.get("name"), pkg.get("version")
+        if isinstance(name, str) and isinstance(version, str):
+            lines.append(f"{name}=={version}")
+    if not lines:
+        raise EnvPrepError("poetry.lock yielded zero valid pinned packages")
+    output.write_text("\n".join(sorted(lines)) + "\n", encoding="utf-8")
+    return output
+
+
+def _export_pipfile_lock(lock_path: Path, output: Path) -> Path:
+    """Read-only export of pinned packages from Pipfile.lock."""
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise EnvPrepError(f"Invalid Pipfile.lock: {error}") from error
+    if not isinstance(data, dict):
+        raise EnvPrepError("Pipfile.lock must be a JSON object")
+    lines: list[str] = []
+    for section in ("default", "develop"):
+        entries = data.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, meta in entries.items():
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("path") or meta.get("editable"):
+                raise EnvPrepError(f"Local path dependencies are not supported in Pipfile.lock: {name}")
+            version = meta.get("version")
+            if isinstance(version, str) and version.startswith("=="):
+                lines.append(f"{name}{version}")
+            elif version is not None:
+                raise EnvPrepError(f"Pipfile.lock entry `{name}` is not pinned with ==: {version}")
+    if not lines:
+        raise EnvPrepError("Pipfile.lock yielded zero valid pinned packages")
+    output.write_text("\n".join(sorted(set(lines))) + "\n", encoding="utf-8")
+    return output
+
+
+def _flatten_requirements(
+    req_path: Path,
+    *,
+    visited: set[Path],
+    lines_out: list[str],
+) -> None:
+    resolved = req_path.resolve()
+    if resolved in visited:
+        raise EnvPrepError(f"Cyclic -r/-c requirement include: {req_path}")
+    if not resolved.is_file():
+        raise EnvPrepError(f"Included requirement file not found: {req_path}")
+    visited.add(resolved)
+    for line in requirement_lines(resolved):
+        if line.startswith(("-r ", "--requirement ", "-c ", "--constraint ")):
+            parts = line.split(maxsplit=1)
+            if len(parts) != 2:
+                raise EnvPrepError(f"Malformed requirement include line: {line}")
+            _flatten_requirements(
+                (resolved.parent / parts[1].strip()),
+                visited=visited,
+                lines_out=lines_out,
+            )
+        else:
+            lines_out.append(line)
+
+
 def base_requirements(repo: Path, run_dir: Path, log_path: Path) -> Path:
-    """Return a requirements file describing the repo's locked dependency set."""
+    """Return a reproducible requirements file describing the repo's locked dependency set."""
     if (repo / "uv.lock").is_file():
         output = run_dir / "base-requirements.txt"
         command = [
@@ -106,17 +188,27 @@ def base_requirements(repo: Path, run_dir: Path, log_path: Path) -> Path:
         run_command(command, repo, log_path)
         reject_local_dependencies(output)
         return output
-    # Never fall back to requirements.txt when a lockfile we cannot read is the real source of truth.
-    for lockfile in ("poetry.lock", "Pipfile.lock"):
-        if (repo / lockfile).is_file():
+    if (repo / "poetry.lock").is_file():
+        return _export_poetry_lock(repo / "poetry.lock", run_dir / "base-requirements.txt")
+    if (repo / "Pipfile.lock").is_file():
+        return _export_pipfile_lock(repo / "Pipfile.lock", run_dir / "base-requirements.txt")
+    for unsupported in ("pdm.lock", "conda-lock.yml"):
+        if (repo / unsupported).is_file():
             raise EnvPrepError(
-                f"{lockfile} is not supported yet (supported: uv.lock, pinned requirements.txt)"
+                f"{unsupported} is not supported yet (supported: uv.lock, poetry.lock, Pipfile.lock, pinned requirements.txt)"
             )
     requirements = repo / "requirements.txt"
     if not requirements.is_file():
-        raise EnvPrepError("No supported dependency file (uv.lock or pinned requirements.txt)")
-    check_fully_pinned(requirements)
-    return requirements
+        raise EnvPrepError(
+            "No supported dependency file (uv.lock, poetry.lock, Pipfile.lock, or pinned requirements.txt)"
+        )
+    flattened: list[str] = []
+    _flatten_requirements(requirements, visited=set(), lines_out=flattened)
+    flattened_path = run_dir / "base-requirements.txt"
+    flattened_path.write_text("\n".join(flattened) + "\n", encoding="utf-8")
+    reject_local_dependencies(flattened_path)
+    check_fully_pinned(flattened_path)
+    return flattened_path if any(line.startswith(("-r ", "--requirement ", "-c ", "--constraint ")) for line in requirement_lines(requirements)) else requirements
 
 
 def reject_local_dependencies(requirements: Path) -> None:
