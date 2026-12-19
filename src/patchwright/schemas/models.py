@@ -6,6 +6,7 @@ import hashlib
 import re
 from datetime import date, datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -416,3 +417,12 @@ class VerificationReport(Strict):
     verdict: Literal["PASS", "PASS_DRAFT_ONLY", "FAIL_CLOSED"]
     verdict_reasons: list[str] = Field(default_factory=list)
     created_at: datetime
+
+
+class MigrationResult(Strict):
+    """Engine -> verification hand-off for one candidate migration worktree."""
+
+    base_repo: Path
+    patched_repo: Path
+    spec: ChangeSpec
+    plan: PatchPlan
