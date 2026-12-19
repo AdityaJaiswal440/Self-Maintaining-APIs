@@ -1,0 +1,25 @@
+{
+  "entries": {
+    "openai-max-completion-tokens": {
+      "path": "openai/openai-max-completion-tokens.json",
+      "sha256": "b1eb0b0bac78b50b6c49f3fba3fe5cd8a6f61724eba80e699fa38f3091eb644c",
+      "signature_b64": null
+    },
+    "openai-model-retire-gpt-4-0613": {
+      "path": "openai/openai-model-retire-gpt-4-0613.json",
+      "sha256": "0e9ea61180fa1ff0a16f7af3b030d8334a784f4491e3a08a50d9eb4b37655006",
+      "signature_b64": null
+    },
+    "openai-structured-outputs-feature": {
+      "path": "openai/openai-structured-outputs-feature.json",
+      "sha256": "f630abeb81946cbb5abba4ad62918a49af276f981b1d40372052303b46fb9778",
+      "signature_b64": null
+    },
+    "openai-v1-chat-completions": {
+      "path": "openai/openai-v1-chat-completions.json",
+      "sha256": "7ebaa597133838816144f6c382ea69899c67e4833ec08cf693d776aa8c8ea97d",
+      "signature_b64": null
+    }
+  },
+  "schema_version": "1"
+}

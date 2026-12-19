@@ -1,0 +1,42 @@
+spec_id: openai-max-completion-tokens
+schema_version: "1"
+vendor: openai
+sdk_package: openai
+title: Replace max_tokens with max_completion_tokens on Chat Completions
+severity: mandatory_breaking
+affected_sdk_range: "<1.45.0"
+target_sdk_range: ">=1.45.0"
+pinned_api_versions: []
+deprecation_date: "2024-09-12"
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals: []
+  note: Deterministic kwarg rename on backend chat completion requests.
+deterministic_codemod_rule:
+  - rule_id: oa-005
+    kind: rename_kwarg
+    match_symbol: openai.OpenAI.chat.completions.create
+    new_symbol: null
+    kwarg_map:
+      max_tokens: max_completion_tokens
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: true
+openapi:
+  old_spec: ../_specs/openai_chat_v0.yaml
+  new_spec: ../_specs/openai_chat_v1.yaml
+contract_schema_delta:
+  openapi_operation_id: createChatCompletion
+  http_method: POST
+  path: /v1/chat/completions
+  removed_request_params:
+    - max_tokens
+  added_required_request_params: []
+  renamed_request_params:
+    max_tokens: max_completion_tokens
+nondeterministic_behavior: false
+source_urls:
+  - https://platform.openai.com/docs/api-reference/chat/create

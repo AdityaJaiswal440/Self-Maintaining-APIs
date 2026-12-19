@@ -1,0 +1,22 @@
+spec_id: openai-structured-outputs-feature
+schema_version: "1"
+vendor: openai
+sdk_package: openai
+title: Structured Outputs (json_schema response_format) available on Chat Completions
+severity: optional_feature
+affected_sdk_range: ">=1.0.0"
+target_sdk_range: ">=1.40.0"
+pinned_api_versions: []
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals: []
+  note: Additive non-breaking capability; routed only to optional digest issue.
+deterministic_codemod_rule: []
+contract_schema_delta: null
+nondeterministic_behavior: false
+source_urls:
+  - https://openai.com/index/introducing-structured-outputs-in-the-api/

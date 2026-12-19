@@ -1,0 +1,39 @@
+spec_id: openai-model-retire-gpt-4-0613
+schema_version: "1"
+vendor: openai
+sdk_package: openai
+title: Replace retired model snapshot gpt-4-0613 with supported successor
+severity: mandatory_breaking
+affected_sdk_range: ">=0.27.0"
+target_sdk_range: ">=1.0.0"
+pinned_api_versions: []
+deprecation_date: "2024-06-13"
+sunset_date: "2024-09-13"
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals: []
+  note: Model ID string replacement; requires eval verification or Draft PR.
+deterministic_codemod_rule:
+  - rule_id: oa-006
+    kind: replace_literal
+    match_symbol: openai.OpenAI.chat.completions.create
+    new_symbol: gpt-4o
+    kwarg_map:
+      gpt-4-0613: gpt-4o
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+openapi:
+  new_spec: ../_specs/openai_chat_v1.yaml
+contract_schema_delta:
+  openapi_operation_id: createChatCompletion
+  http_method: POST
+  path: /v1/chat/completions
+  removed_request_params: []
+  added_required_request_params: []
+  renamed_request_params: {}
+nondeterministic_behavior: true
+source_urls:
+  - https://platform.openai.com/docs/deprecations
