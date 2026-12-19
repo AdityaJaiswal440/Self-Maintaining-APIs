@@ -1,0 +1,68 @@
+spec_id: openai-v1-chat-completions
+schema_version: "1"
+vendor: openai
+sdk_package: openai
+title: Module-level ChatCompletion API removed in openai-python v1
+severity: mandatory_breaking
+affected_sdk_range: "<1.0.0"
+target_sdk_range: ">=1.0.0"
+pinned_api_versions: []
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals: []
+  note: Backend-only SDK surface change.
+deterministic_codemod_rule:
+  - rule_id: oa-001
+    kind: rename_attr_path
+    match_symbol: openai.ChatCompletion.create
+    new_symbol: client.chat.completions.create
+    kwarg_map:
+      engine: model
+    drop_kwargs: []
+    preconditions:
+      - client_instance_available_or_insertable
+      - no_cross_module_global_openai_config
+    paired_test_rewrites: true
+  - rule_id: oa-002
+    kind: global_to_client
+    match_symbol: openai.api_key
+    new_symbol: "OpenAI(api_key=...)"
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions:
+      - single_client_module
+    paired_test_rewrites: false
+  - rule_id: oa-003
+    kind: rename_import
+    match_symbol: openai.error.RateLimitError
+    new_symbol: openai.RateLimitError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-004
+    kind: response_attr_access
+    match_symbol: openai.ChatCompletion.create
+    new_symbol: client.chat.completions.create
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: true
+openapi:
+  new_spec: ../_specs/openai_chat_v1.yaml
+contract_schema_delta:
+  openapi_operation_id: createChatCompletion
+  http_method: POST
+  path: /v1/chat/completions
+  removed_request_params:
+    - engine
+  added_required_request_params: []
+  renamed_request_params:
+    engine: model
+nondeterministic_behavior: false
+source_urls:
+  - https://github.com/openai/openai-python/discussions/742

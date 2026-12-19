@@ -6,6 +6,10 @@ from typing import Annotated
 import typer
 
 from patchwright import __version__
+from patchwright.orchestrator import PatchwrightError
+from patchwright.registry.compiler import build_registry, draft_rule
+from patchwright.registry.loader import load_specs_from_registry
+from patchwright.scoping.evaluator import build_repo_snapshot, evaluate_applicability
 
 app = typer.Typer(
     name="patchwright",
@@ -81,10 +85,29 @@ def scan(
     ] = Path("."),
     registry: Annotated[str, typer.Option("--registry")] = "registry/index.json",
     specs: Annotated[str, typer.Option("--specs")] = "",
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Require signed ChangeSpec bundles.")
+    ] = False,
+    public_key: Annotated[
+        Path | None, typer.Option("--public-key", help="Optional Ed25519 PEM public key.")
+    ] = None,
 ) -> None:
-    """Run scoping, discovery, and blast-radius classification without modifying files."""
-    typer.echo(f"Patchwright scan not yet implemented (repo={repo}, registry={registry}).")
-    raise typer.Exit(code=1)
+    """Run registry verification and dependency/API-pin scoping (discovery in Phase 2)."""
+    try:
+        spec_ids = [s.strip() for s in specs.split(",") if s.strip()] or None
+        pub_bytes = public_key.read_bytes() if public_key else None
+        loaded_specs = load_specs_from_registry(
+            registry, spec_ids=spec_ids, public_key_pem=pub_bytes, strict=strict
+        )
+        snapshot = build_repo_snapshot(repo)
+    except PatchwrightError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+
+    typer.echo(f"Repo SHA: {snapshot.repo_sha[:12]} | SDKs: {len(snapshot.sdks)} | Pins: {len(snapshot.api_pins)}")
+    for spec in loaded_specs:
+        decision = evaluate_applicability(snapshot, spec)
+        typer.echo(f"  [{decision.status.value}] {spec.spec_id}: {decision.reason}")
 
 
 @app.command()
@@ -112,19 +135,30 @@ def verify(
 def registry_build(
     rules_dir: Annotated[Path, typer.Option("--rules")] = Path("rules"),
     out_dir: Annotated[Path, typer.Option("--out")] = Path("registry"),
+    private_key: Annotated[
+        Path | None, typer.Option("--private-key", help="Optional Ed25519 PEM private key.")
+    ] = None,
 ) -> None:
     """Compile ChangeSpec bundles and index.json from OpenAPI diffs and curated rules."""
-    typer.echo(f"Registry build not yet implemented (rules={rules_dir}, out={out_dir}).")
-    raise typer.Exit(code=1)
+    try:
+        key_bytes = private_key.read_bytes() if private_key else None
+        index = build_registry(rules_dir=rules_dir, out_dir=out_dir, private_key_pem=key_bytes)
+    except PatchwrightError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    typer.echo(f"Compiled {len(index.entries)} ChangeSpec(s) into {out_dir / 'index.json'}")
 
 
 @registry_app.command("draft")
 def registry_draft(
     spec_id: Annotated[str, typer.Option("--spec-id")],
+    vendor: Annotated[str, typer.Option("--vendor")] = "openai",
+    title: Annotated[str, typer.Option("--title")] = "TODO: describe breaking API change",
+    rules_dir: Annotated[Path, typer.Option("--rules")] = Path("rules"),
 ) -> None:
     """Draft a rule YAML into rules/_drafts/ for human review."""
-    typer.echo(f"Registry draft not yet implemented (spec_id={spec_id}).")
-    raise typer.Exit(code=1)
+    path = draft_rule(spec_id=spec_id, vendor=vendor, title=title, rules_dir=rules_dir)
+    typer.echo(f"Wrote draft rule to {path} (move to rules/<vendor>/ after human review)")
 
 
 @bench_app.command("run")
