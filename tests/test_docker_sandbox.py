@@ -186,3 +186,14 @@ def test_docker_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox.subprocess, "run", missing)
     with pytest.raises(sandbox.SandboxError, match="not available"):
         sandbox.find_image()
+
+
+def test_hides_git_worktree_file_as_empty_mount(tmp_path: Path, docker: FakeDocker) -> None:
+    for name in ("repo", "venv", "run/l2"):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    (tmp_path / "repo" / ".git").write_text("gitdir: /host/secret/.git/worktrees/wt\n")
+    sandbox.run_tests(
+        "l2_wt", IMAGE, tmp_path / "repo", tmp_path / "venv", tmp_path / "run/l2", writable_copy=False
+    )
+    mounts = option(docker.run_command, "-v")
+    assert any(m.endswith(":/work/.git:ro") for m in mounts)

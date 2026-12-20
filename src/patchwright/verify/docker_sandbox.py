@@ -98,10 +98,13 @@ def read_only_mount(source: Path, target: str) -> list[str]:
 
 
 def hide_credentials(repo: Path, mount_point: str, empty_file: Path) -> list[str]:
-    """Cover .git (its config may hold a CI token) and .env files inside the mounted repo."""
+    """Cover .git (dir or worktree file) and .env files inside the mounted repo."""
     options = []
-    if (repo / ".git").is_dir():
+    dot_git = repo / ".git"
+    if dot_git.is_dir():
         options += ["--tmpfs", f"{mount_point}/.git:ro,size=1m"]
+    elif dot_git.is_file():
+        options += read_only_mount(empty_file, f"{mount_point}/.git")
     for file in repo_files(repo):
         if Path(file).name == ".env" or Path(file).name.startswith(".env."):
             options += read_only_mount(empty_file, f"{mount_point}/{file}")
@@ -115,28 +118,58 @@ def build_command(
     venv: Path,
     empty_file: Path,
     writable_copy: bool,
+    *,
+    extra_mounts: list[tuple[Path, str, str]] | None = None,
+    extra_env: dict[str, str] | None = None,
+    extra_pytest_args: list[str] | None = None,
 ) -> list[str]:
     """Build the docker command. The host worktree is always mounted read-only."""
     source = "/src" if writable_copy else "/work"
     command = ["docker", "run", "--rm", "--pull", "never", "--name", container, *RESTRICTIONS]
     command += ["-e", "PYTHONDONTWRITEBYTECODE=1", "--workdir", "/work"]
+    for key, value in sorted((extra_env or {}).items()):
+        command += ["-e", f"{key}={value}"]
     command += read_only_mount(repo, source) + hide_credentials(repo, source, empty_file)
     command += read_only_mount(venv, "/venv")
+    for host_path, container_path, mode in extra_mounts or []:
+        if ":" in str(host_path) or ":" in container_path:
+            raise SandboxError(f"Paths containing ':' cannot be mounted safely: {host_path}")
+        command += ["-v", f"{host_path}:{container_path}:{mode}"]
+    pytest_cmd = [*PYTEST, *(extra_pytest_args or [])]
     if writable_copy:
         # Without mode=1777 this tmpfs belongs to root and the sandbox user cannot fill it.
         command += ["--tmpfs", f"/work:{SCRATCH},mode=1777", image.image_id]
-        return [*command, "sh", "-c", COPY_THEN_RUN, "sh", *PYTEST]
-    return [*command, image.image_id, *PYTEST]
+        return [*command, "sh", "-c", COPY_THEN_RUN, "sh", *pytest_cmd]
+    return [*command, image.image_id, *pytest_cmd]
 
 
 def run_tests(
-    name: str, image: SandboxImage, repo: Path, venv: Path, log_dir: Path, writable_copy: bool
+    name: str,
+    image: SandboxImage,
+    repo: Path,
+    venv: Path,
+    log_dir: Path,
+    writable_copy: bool,
+    *,
+    extra_mounts: list[tuple[Path, str, str]] | None = None,
+    extra_env: dict[str, str] | None = None,
+    extra_pytest_args: list[str] | None = None,
 ) -> Execution:
     """Run the repo's tests in a fresh container, writing all output to `<name>.log`."""
     container = f"patchwright-l2-{uuid.uuid4().hex}"
     log_path, empty_file = log_dir / f"{name}.log", log_dir.parent / "empty"
     empty_file.touch()
-    command = build_command(container, image, repo, venv, empty_file, writable_copy)
+    command = build_command(
+        container,
+        image,
+        repo,
+        venv,
+        empty_file,
+        writable_copy,
+        extra_mounts=extra_mounts,
+        extra_env=extra_env,
+        extra_pytest_args=extra_pytest_args,
+    )
     started = time.monotonic()
     try:
         with log_path.open("wb") as log:

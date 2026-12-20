@@ -10,11 +10,16 @@ import libcst as cst
 from libcst.metadata import MetadataWrapper, PositionProvider
 
 from patchwright.discovery import DiscoveryReport
-from patchwright.patch.tier_a_libcst.client_and_attr import apply_client_and_attr_rules
+from patchwright.patch.sync import find_paired_test_mock_spans
+from patchwright.patch.tier_a_libcst.client_and_attr import (
+    _extract_module_aliases,
+    apply_client_and_attr_rules,
+)
 from patchwright.patch.tier_a_libcst.imports import RenameImportTransformer
 from patchwright.patch.tier_a_libcst.kwargs_and_literals import KwargAndLiteralTransformer
 from patchwright.patch.tier_a_libcst.response_access import ResponseAttrAccessTransformer
 from patchwright.schemas import (
+    AuthorizedSpan,
     CallSiteEvidence,
     ChangeSpec,
     FilePatch,
@@ -93,7 +98,10 @@ def build_tier_a_patch_plan(
         if (
             any(
                 r.kind == RuleKind.RENAME_ATTR_PATH
-                and "no_cross_module_global_openai_config" in r.preconditions
+                and (
+                    "no_cross_module_global_openai_config" in r.preconditions
+                    or "no_cross_module_global_stripe_config" in r.preconditions
+                )
                 for r in spec.deterministic_codemod_rule
                 if r.rule_id in site.rule_ids
             )
@@ -104,6 +112,7 @@ def build_tier_a_patch_plan(
         by_file.setdefault(site.span.file, []).append(site)
 
     patches: list[FilePatch] = []
+    authorized_spans: list[AuthorizedSpan] = []
     rules = spec.deterministic_codemod_rule
 
     for rel_file, sites in sorted(by_file.items()):
@@ -164,10 +173,12 @@ def build_tier_a_patch_plan(
         ]
         if kw_rules:
             positions = _collect_line_positions(module)
+            aliases, _ = _extract_module_aliases(module)
             kw_tx = KwargAndLiteralTransformer(
                 kw_rules,
                 target_lines=None if (attr_rules or global_rules) else target_lines,
                 line_positions=positions,
+                aliases=aliases,
             )
             module = module.visit(kw_tx)
 
@@ -200,11 +211,26 @@ def build_tier_a_patch_plan(
             )
         )
         handled_ids.extend(s.call_id for s in sites)
+        for s in sites:
+            authorized_spans.append(
+                AuthorizedSpan(
+                    file=s.span.file,
+                    start_line=max(1, s.span.start_line - 15),
+                    end_line=s.span.end_line + 15,
+                    role=PatchRole.CALL_SITE,
+                    source_reason="call_site_window",
+                )
+            )
+            authorized_spans.extend(discovery.dynamic_origin_spans.get(s.call_id, []))
+
+    if patches:
+        authorized_spans.extend(find_paired_test_mock_spans(root, spec))
 
     return PatchPlan(
         plan_id=plan_id,
         spec_id=spec.spec_id,
         call_ids=handled_ids,
+        authorized_spans=authorized_spans,
         patches=patches,
         skipped_call_ids=skipped_ids,
         token_budget_in=0,

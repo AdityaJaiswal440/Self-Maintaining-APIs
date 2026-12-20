@@ -125,14 +125,16 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         self.changed = False
         self.inserted_client_from_global = False
         self.needs_openai_client_import = False
+        self.needs_stripe_client_import = False
         self.needs_module_client_decl = False
+        self.module_client_vendor: str = "openai"
 
     def _find_class_client(self, class_node: cst.ClassDef) -> str | None:
         for stmt in ast_walk_class(class_node):
             if isinstance(stmt, cst.Assign) and isinstance(stmt.value, cst.Call):
                 callee = _dotted(stmt.value.func)
                 resolved = self.aliases.get(callee, callee) if callee else None
-                if resolved in {"openai.OpenAI", "openai.AsyncOpenAI"}:
+                if resolved in {"openai.OpenAI", "openai.AsyncOpenAI", "stripe.StripeClient"}:
                     for t in stmt.targets:
                         target_str = _dotted(t.target)
                         if target_str and target_str.startswith("self."):
@@ -164,11 +166,19 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         resolved_target = self._resolve_alias_chain(target_dotted)
         for rule in self.global_rules:
             if resolved_target == rule.match_symbol:
+                is_stripe = rule.match_symbol.startswith("stripe.") or (
+                    rule.new_symbol or ""
+                ).startswith("StripeClient")
+                ctor_name = "StripeClient" if is_stripe else "OpenAI"
                 self.changed = True
                 self.inserted_client_from_global = True
-                self.needs_openai_client_import = True
+                if is_stripe:
+                    self.needs_stripe_client_import = True
+                    self.module_client_vendor = "stripe"
+                else:
+                    self.needs_openai_client_import = True
                 new_call = cst.Call(
-                    func=cst.Name("OpenAI"),
+                    func=cst.Name(ctor_name),
                     args=[
                         cst.Arg(
                             keyword=cst.Name("api_key"),
@@ -197,8 +207,8 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         call_line = self.line_positions.get(original_node)
         if self.target_lines is not None and call_line not in self.target_lines:
             return updated_node
-        # Skip **kwargs calls (Tier-B responsibility)
-        if any(arg.star == "**" for arg in updated_node.args):
+        # Skip *args / **kwargs calls (Tier-B responsibility)
+        if any(arg.star in {"*", "**"} for arg in updated_node.args):
             return updated_node
 
         dotted = _dotted(updated_node.func)
@@ -208,13 +218,22 @@ class _ClientAttrRewriter(cst.CSTTransformer):
 
         for rule in self.attr_rules:
             if resolved == rule.match_symbol and rule.new_symbol:
+                wrap_params = "wrap_kwargs_in_params" in rule.preconditions
+                if wrap_params and any(arg.keyword is None for arg in updated_node.args):
+                    continue
+
                 client_expr = self._active_client_expr()
                 new_target = rule.new_symbol
+                is_stripe = rule.match_symbol.startswith("stripe.")
                 if new_target.startswith("client."):
                     new_target = f"{client_expr}.{new_target[len('client.'):]}"
-                if client_expr == self.module_client_name and not self.inserted_client_from_global:
-                    self.needs_module_client_decl = True
-                    self.needs_openai_client_import = True
+                    if client_expr == self.module_client_name and not self.inserted_client_from_global:
+                        self.needs_module_client_decl = True
+                        if is_stripe:
+                            self.needs_stripe_client_import = True
+                            self.module_client_vendor = "stripe"
+                        else:
+                            self.needs_openai_client_import = True
 
                 new_args: list[cst.Arg] = []
                 for arg in updated_node.args:
@@ -227,10 +246,32 @@ class _ClientAttrRewriter(cst.CSTTransformer):
                     else:
                         new_args.append(arg)
 
+                if wrap_params:
+                    elements = [
+                        cst.DictElement(
+                            key=cst.SimpleString(f'"{a.keyword.value}"'),
+                            value=a.value,
+                        )
+                        for a in new_args
+                        if a.keyword is not None
+                    ]
+                    final_args = (
+                        cst.Arg(
+                            keyword=cst.Name("params"),
+                            value=cst.Dict(elements=elements),
+                            equal=cst.AssignEqual(
+                                whitespace_before=cst.SimpleWhitespace(""),
+                                whitespace_after=cst.SimpleWhitespace(""),
+                            ),
+                        ),
+                    )
+                else:
+                    final_args = tuple(new_args)
+
                 self.changed = True
                 return updated_node.with_changes(
                     func=_build_attr(new_target),
-                    args=tuple(new_args),
+                    args=final_args,
                 )
         return updated_node
 
@@ -258,7 +299,7 @@ def _find_existing_module_client(
                 callee = _dotted(item.value.func)
                 resolved = aliases.get(callee, callee) if callee else None
                 if (
-                    resolved in {"openai.OpenAI", "openai.AsyncOpenAI"}
+                    resolved in {"openai.OpenAI", "openai.AsyncOpenAI", "stripe.StripeClient"}
                     and len(item.targets) == 1
                     and isinstance(item.targets[0].target, cst.Name)
                 ):
@@ -307,13 +348,15 @@ def _normalize_import_block(module: cst.Module) -> cst.Module:
     return module.with_changes(body=tuple(body))
 
 
-def _insert_client_after_imports(module: cst.Module, client_name: str) -> cst.Module:
+def _insert_client_after_imports(
+    module: cst.Module, client_name: str, ctor_expr: str = "OpenAI()"
+) -> cst.Module:
     body = list(module.body)
     last_import_idx = -1
     for idx, stmt in enumerate(body):
         if _is_import_stmt(stmt):
             last_import_idx = idx
-    decl = cst.parse_statement(f"{client_name} = OpenAI()\n")
+    decl = cst.parse_statement(f"{client_name} = {ctor_expr}\n")
     decl = decl.with_changes(leading_lines=[cst.EmptyLine()])
     insert_at = last_import_idx + 1
     body.insert(insert_at, decl)
@@ -347,34 +390,51 @@ def apply_client_and_attr_rules(
         return module, False
 
     if rewriter.needs_module_client_decl and existing_client is None:
-        updated = _insert_client_after_imports(updated, client_name)
+        ctor_expr = (
+            'StripeClient(api_key=os.environ.get("STRIPE_API_KEY", ""))'
+            if rewriter.module_client_vendor == "stripe"
+            else "OpenAI()"
+        )
+        updated = _insert_client_after_imports(updated, client_name, ctor_expr=ctor_expr)
 
     if rewriter.needs_openai_client_import:
         ctx = CodemodContext()
         AddImportsVisitor.add_needed_import(ctx, "openai", "OpenAI")
         updated = AddImportsVisitor(ctx).transform_module(updated)
 
-    # Clean up unused legacy openai / ChatCompletion imports safely whenever rewrites occurred
+    if rewriter.needs_stripe_client_import:
+        ctx = CodemodContext()
+        if rewriter.needs_module_client_decl and existing_client is None:
+            AddImportsVisitor.add_needed_import(ctx, "os")
+        AddImportsVisitor.add_needed_import(ctx, "stripe", "StripeClient")
+        updated = AddImportsVisitor(ctx).transform_module(updated)
+
+    # Clean up unused legacy openai / stripe imports safely whenever rewrites occurred
     rm_ctx = CodemodContext()
     removed_any = False
     for local_name, canonical in aliases.items():
-        if canonical == "openai" and not _module_uses_name(updated, local_name):
+        if canonical in {"openai", "stripe"} and not _module_uses_name(updated, local_name):
             RemoveImportsVisitor.remove_unused_import(
-                rm_ctx, "openai", None, None if local_name == "openai" else local_name
+                rm_ctx, canonical, None, None if local_name == canonical else local_name
             )
             removed_any = True
-        elif canonical == "openai.ChatCompletion" and not _module_uses_name(updated, local_name):
+        elif canonical.startswith(("openai.", "stripe.")) and canonical not in {
+            "openai.OpenAI",
+            "openai.AsyncOpenAI",
+            "stripe.StripeClient",
+        } and not _module_uses_name(updated, local_name):
+            pkg, obj_name = canonical.split(".", 1)
             RemoveImportsVisitor.remove_unused_import(
                 rm_ctx,
-                "openai",
-                "ChatCompletion",
-                None if local_name == "ChatCompletion" else local_name,
+                pkg,
+                obj_name,
+                None if local_name == obj_name else local_name,
             )
             removed_any = True
     if removed_any:
         updated = RemoveImportsVisitor(rm_ctx).transform_module(updated)
 
-    if rewriter.needs_openai_client_import or removed_any:
+    if rewriter.needs_openai_client_import or rewriter.needs_stripe_client_import or removed_any:
         updated = _normalize_import_block(updated)
 
     return updated, True

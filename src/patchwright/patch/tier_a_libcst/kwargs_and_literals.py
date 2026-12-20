@@ -32,11 +32,23 @@ class KwargAndLiteralTransformer(cst.CSTTransformer):
         *,
         target_lines: set[int] | None = None,
         line_positions: dict[cst.CSTNode, int] | None = None,
+        aliases: dict[str, str] | None = None,
     ) -> None:
         self.rules = rules
         self.target_lines = target_lines
         self.line_positions = line_positions or {}
+        self.aliases = aliases or {}
         self.changed = False
+
+    def _resolve_dotted(self, expr: cst.BaseExpression) -> str | None:
+        dotted = _dotted_expr(expr)
+        if not dotted:
+            return None
+        parts = dotted.split(".")
+        head = self.aliases.get(parts[0])
+        if head:
+            return ".".join([head, *parts[1:]])
+        return dotted
 
     def _line_of(self, node: cst.CSTNode) -> int | None:
         return self.line_positions.get(node)
@@ -53,6 +65,7 @@ class KwargAndLiteralTransformer(cst.CSTTransformer):
 
         kwarg_rules = [r for r in self.rules if r.kind == RuleKind.RENAME_KWARG]
         literal_rules = [r for r in self.rules if r.kind == RuleKind.REPLACE_LITERAL]
+        pin_rules = [r for r in self.rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN]
 
         args_list = list(updated_node.args)
         local_changed = False
@@ -85,6 +98,22 @@ class KwargAndLiteralTransformer(cst.CSTTransformer):
                         )
                         local_changed = True
 
+        for r in pin_rules:
+            if not r.new_symbol:
+                continue
+            for idx, arg in enumerate(clean_args):
+                if (
+                    arg.keyword is not None
+                    and arg.keyword.value in {"stripe_version", r.match_symbol}
+                    and isinstance(arg.value, cst.SimpleString)
+                ):
+                    inner = arg.value.evaluated_value
+                    if isinstance(inner, str) and inner != r.new_symbol:
+                        clean_args[idx] = arg.with_changes(
+                            value=_replace_string_preserving_quotes(arg.value, r.new_symbol)
+                        )
+                        local_changed = True
+
         if local_changed:
             self.changed = True
             return updated_node.with_changes(args=tuple(clean_args))
@@ -95,11 +124,39 @@ class KwargAndLiteralTransformer(cst.CSTTransformer):
         if not pin_rules or not isinstance(updated_node.value, cst.SimpleString):
             return updated_node
         for target in updated_node.targets:
-            dotted = _dotted_expr(target.target)
+            dotted = self._resolve_dotted(target.target)
             for r in pin_rules:
                 if dotted and dotted == r.match_symbol and r.new_symbol:
-                    self.changed = True
-                    return updated_node.with_changes(
-                        value=_replace_string_preserving_quotes(updated_node.value, r.new_symbol)
-                    )
+                    inner = updated_node.value.evaluated_value
+                    if isinstance(inner, str) and inner != r.new_symbol:
+                        self.changed = True
+                        return updated_node.with_changes(
+                            value=_replace_string_preserving_quotes(updated_node.value, r.new_symbol)
+                        )
+        return updated_node
+
+    def leave_DictElement(
+        self, original_node: cst.DictElement, updated_node: cst.DictElement
+    ) -> cst.DictElement:
+        pin_rules = [r for r in self.rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN]
+        if not pin_rules:
+            return updated_node
+        el_line = self._line_of(original_node)
+        if self.target_lines is not None and el_line not in self.target_lines:
+            return updated_node
+        if not (
+            isinstance(updated_node.key, cst.SimpleString)
+            and isinstance(updated_node.value, cst.SimpleString)
+        ):
+            return updated_node
+        key_val = updated_node.key.evaluated_value
+        val_str = updated_node.value.evaluated_value
+        if not isinstance(key_val, str) or not isinstance(val_str, str):
+            return updated_node
+        for r in pin_rules:
+            if r.new_symbol and key_val.lower() == r.match_symbol.lower() and val_str != r.new_symbol:
+                self.changed = True
+                return updated_node.with_changes(
+                    value=_replace_string_preserving_quotes(updated_node.value, r.new_symbol)
+                )
         return updated_node

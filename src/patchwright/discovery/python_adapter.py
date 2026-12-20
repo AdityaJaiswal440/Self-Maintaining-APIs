@@ -25,6 +25,7 @@ from patchwright.schemas import (
     Span,
     compute_call_id,
 )
+from patchwright.scoping.pins import compare_api_version_pin
 from patchwright.scoping.versions import iter_repo_files
 
 _TS_PY_LANGUAGE = Language(tspython.language())
@@ -352,6 +353,21 @@ def _compute_confidence(
     return round(max(0.0, min(1.0, score)), 4)
 
 
+def _pin_value_is_affected(pin_value: str, spec: ChangeSpec, rule: CodemodRule) -> bool:
+    if spec.pinned_api_versions:
+        for pin in spec.pinned_api_versions:
+            if (
+                pin.header.lower() == rule.match_symbol.lower()
+                or rule.match_symbol in {"stripe.api_version", "stripe_version"}
+                or len(spec.pinned_api_versions) == 1
+            ):
+                cmp_res = compare_api_version_pin(pin_value, pin.affected_if)
+                if cmp_res is not None:
+                    return cmp_res
+                return True
+    return rule.new_symbol is not None and pin_value != rule.new_symbol
+
+
 def _rule_matches_call(
     rule: CodemodRule,
     symbol_path: str,
@@ -360,7 +376,19 @@ def _rule_matches_call(
     kwargs_dynamic_names: list[str],
     is_dynamic_kwargs: bool,
     dynamic_trace_resolved: bool,
+    spec: ChangeSpec | None = None,
 ) -> bool:
+    if rule.kind == RuleKind.REPLACE_API_VERSION_PIN:
+        if symbol_path == rule.match_symbol or symbol_path.startswith("stripe."):
+            for kw in node.keywords:
+                if kw.arg in {"stripe_version", rule.match_symbol}:
+                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        if spec is not None:
+                            return _pin_value_is_affected(kw.value.value, spec, rule)
+                        return rule.new_symbol is not None and kw.value.value != rule.new_symbol
+                    return True
+        return False
+
     if symbol_path != rule.match_symbol:
         return False
 
@@ -619,7 +647,7 @@ class PythonAdapter:
             return chain, False
 
         for node in ast.walk(mod.tree):
-            # 1. Global SDK config mutations + GLOBAL_TO_CLIENT rule matches
+            # 1. Global SDK config mutations + GLOBAL_TO_CLIENT + REPLACE_API_VERSION_PIN
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     if isinstance(target, ast.Attribute):
@@ -627,7 +655,11 @@ class PythonAdapter:
                         if not sym:
                             continue
                         parts = sym.split(".")
-                        if len(parts) == 2 and parts[0] in {"openai", "stripe"} and parts[1] in _GLOBAL_CONFIG_ATTRS:
+                        if (
+                            len(parts) == 2
+                            and parts[0] in {"openai", "stripe"}
+                            and parts[1] in _GLOBAL_CONFIG_ATTRS
+                        ):
                             global_configs.append(
                                 GlobalConfigSite(
                                     file=mod.rel_path,
@@ -663,6 +695,89 @@ class PythonAdapter:
                                         rule_ids=matched_rules,
                                     )
                                 )
+                        pin_rules = [
+                            rule.rule_id
+                            for sp, rule in all_rules
+                            if rule.kind == RuleKind.REPLACE_API_VERSION_PIN
+                            and rule.match_symbol == sym
+                            and (
+                                not (
+                                    isinstance(node.value, ast.Constant)
+                                    and isinstance(node.value.value, str)
+                                )
+                                or _pin_value_is_affected(node.value.value, sp, rule)
+                            )
+                        ]
+                        if pin_rules:
+                            span = Span(
+                                file=mod.rel_path,
+                                start_line=node.lineno,
+                                start_col=node.col_offset,
+                                end_line=getattr(node, "end_lineno", node.lineno) or node.lineno,
+                                end_col=getattr(node, "end_col_offset", node.col_offset)
+                                or node.col_offset,
+                            )
+                            evidences.append(
+                                CallSiteEvidence(
+                                    call_id=compute_call_id(
+                                        mod.rel_path, node.lineno, node.col_offset, sym
+                                    ),
+                                    span=span,
+                                    symbol_path=sym,
+                                    raw_symbol_text=ast.unparse(target),
+                                    confidence=(
+                                        1.0
+                                        if isinstance(node.value, ast.Constant)
+                                        and isinstance(node.value.value, str)
+                                        else 0.5
+                                    ),
+                                    rule_ids=pin_rules,
+                                )
+                            )
+
+            elif isinstance(node, ast.Dict):
+                for key_node, val_node in zip(node.keys, node.values, strict=False):
+                    if not (
+                        isinstance(key_node, ast.Constant)
+                        and isinstance(key_node.value, str)
+                        and isinstance(val_node, ast.Constant)
+                        and isinstance(val_node.value, str)
+                    ):
+                        continue
+                    key_str = key_node.value
+                    val_str = val_node.value
+                    pin_rules = [
+                        rule.rule_id
+                        for sp, rule in all_rules
+                        if rule.kind == RuleKind.REPLACE_API_VERSION_PIN
+                        and rule.match_symbol.lower() == key_str.lower()
+                        and _pin_value_is_affected(val_str, sp, rule)
+                    ]
+                    if pin_rules:
+                        span = Span(
+                            file=mod.rel_path,
+                            start_line=key_node.lineno,
+                            start_col=key_node.col_offset,
+                            end_line=getattr(val_node, "end_lineno", val_node.lineno)
+                            or val_node.lineno,
+                            end_col=getattr(val_node, "end_col_offset", val_node.col_offset)
+                            or val_node.col_offset,
+                        )
+                        evidences.append(
+                            CallSiteEvidence(
+                                call_id=compute_call_id(
+                                    mod.rel_path,
+                                    key_node.lineno,
+                                    key_node.col_offset,
+                                    key_str,
+                                ),
+                                span=span,
+                                symbol_path=key_str,
+                                raw_symbol_text=f"{key_str}={val_str}",
+                                confidence=1.0 if not mod.has_star_import else 0.7,
+                                rule_ids=pin_rules,
+                            )
+                        )
 
             # 2. Import renames (RENAME_IMPORT)
             elif isinstance(node, ast.ImportFrom) and node.module:
@@ -775,6 +890,12 @@ class PythonAdapter:
                 origin_line_ranges: list[tuple[int, int]] = []
 
                 if is_dynamic:
+                    enc_fn = self._enclosing_func(node.lineno, local_func_map)
+                    enc_kw_name = (
+                        enc_fn.node.args.kwarg.arg
+                        if enc_fn and enc_fn.node.args.kwarg
+                        else None
+                    )
                     for star_val in star_kws:
                         keys, ok = _extract_dict_keys(
                             star_val,
@@ -782,6 +903,44 @@ class PythonAdapter:
                             node.lineno,
                             spans_out=origin_line_ranges,
                         )
+                        if (
+                            not ok
+                            and isinstance(star_val, ast.Name)
+                            and enc_fn is not None
+                            and enc_kw_name == star_val.id
+                        ):
+                            target_fn_name = enc_fn.node.name
+                            caller_keys: list[str] = []
+                            caller_ok = True
+                            found_caller = False
+                            for sub in ast.walk(mod.tree):
+                                if not isinstance(sub, ast.Call):
+                                    continue
+                                callee_match = (
+                                    isinstance(sub.func, ast.Name)
+                                    and sub.func.id == target_fn_name
+                                ) or (
+                                    isinstance(sub.func, ast.Attribute)
+                                    and sub.func.attr == target_fn_name
+                                )
+                                if not callee_match:
+                                    continue
+                                found_caller = True
+                                for ckw in sub.keywords:
+                                    if ckw.arg is not None:
+                                        caller_keys.append(ckw.arg)
+                                    else:
+                                        sk, sok = _extract_dict_keys(
+                                            ckw.value,
+                                            mod.assignments,
+                                            sub.lineno,
+                                            spans_out=origin_line_ranges,
+                                        )
+                                        caller_keys.extend(sk)
+                                        caller_ok = caller_ok and sok
+                            if found_caller and caller_keys:
+                                keys = caller_keys
+                                ok = caller_ok
                         dyn_names.extend(keys)
                         dyn_resolved = dyn_resolved and ok
 
@@ -841,7 +1000,7 @@ class PythonAdapter:
 
                 matched = [
                     rule.rule_id
-                    for _sp, rule in all_rules
+                    for sp, rule in all_rules
                     if _rule_matches_call(
                         rule,
                         symbol_path,
@@ -850,6 +1009,7 @@ class PythonAdapter:
                         dyn_names,
                         is_dynamic,
                         dyn_resolved,
+                        spec=sp,
                     )
                 ]
                 if not matched:

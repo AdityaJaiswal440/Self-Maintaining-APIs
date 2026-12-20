@@ -8,10 +8,20 @@ from pathlib import Path
 
 import libcst as cst
 
-from patchwright.schemas import ChangeSpec, CodemodRule, FilePatch, PatchPlan, PatchRole
+from patchwright.schemas import (
+    AuthorizedSpan,
+    ChangeSpec,
+    CodemodRule,
+    FilePatch,
+    PatchPlan,
+    PatchRole,
+)
 
 _MOCK_PATCH_TARGET_MAP: dict[str, str] = {
     "openai.ChatCompletion.create": "openai.resources.chat.completions.Completions.create",
+    "stripe.Customer.create": "stripe.CustomerService.create",
+    "stripe.Invoice.create": "stripe.Invoice.create",
+    "stripe.PaymentIntent.create": "stripe.PaymentIntent.create",
 }
 
 _MOCK_ASSERTION_METHODS = frozenset({
@@ -28,6 +38,67 @@ def _is_test_file(rel_path: str) -> bool:
         or p.name.endswith("_test.py")
         or "tests" in p.parts
     )
+
+
+def find_paired_test_mock_spans(repo_root: Path, spec: ChangeSpec) -> list[AuthorizedSpan]:
+    """Locate TEST_MOCK spans in test files eligible for reactive or proactive mock sync."""
+    paired_rules = [r for r in spec.deterministic_codemod_rule if r.paired_test_rewrites]
+    if not paired_rules:
+        return []
+
+    target_symbols = {r.match_symbol for r in paired_rules if r.match_symbol != r.new_symbol}
+    kwarg_names = {k for r in paired_rules for k in r.kwarg_map}
+    if not target_symbols and not kwarg_names:
+        return []
+
+    root = repo_root.resolve()
+    spans: list[AuthorizedSpan] = []
+    for py_file in sorted(root.rglob("*.py")):
+        if any(part.startswith(".") or part in {"venv", "node_modules"} for part in py_file.parts):
+            continue
+        rel = py_file.relative_to(root).as_posix()
+        if not _is_test_file(rel):
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+
+        matched_lines: list[tuple[int, int]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            hit = False
+            # mock.patch("...") or monkeypatch target string
+            if node.args and isinstance(node.args[0], ast.Constant):
+                val = node.args[0].value
+                if isinstance(val, str) and any(
+                    val == sym or val.endswith(f".{sym}") for sym in target_symbols
+                ):
+                    hit = True
+            # assert_called_with(old_kw=...) / call(old_kw=...)
+            if (
+                not hit
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _MOCK_ASSERTION_METHODS
+                and any(kw.arg in kwarg_names for kw in node.keywords if kw.arg)
+            ):
+                hit = True
+            if hit:
+                end_line = getattr(node, "end_lineno", node.lineno) or node.lineno
+                matched_lines.append((max(1, node.lineno - 2), end_line + 2))
+
+        for start, end in matched_lines:
+            spans.append(
+                AuthorizedSpan(
+                    file=rel,
+                    start_line=start,
+                    end_line=end,
+                    role=PatchRole.TEST_MOCK,
+                    source_reason="paired_test_mock_window",
+                )
+            )
+    return spans
 
 
 def _is_patch_call(func: cst.BaseExpression) -> bool:
