@@ -1,0 +1,34 @@
+## ⚙️ Patchwright: `{{ spec.spec_id }}` ({{ spec.vendor.value }}){% if is_draft %} [DRAFT]{% endif %}
+
+**Why:** {{ spec.title }}. Severity: **{{ spec.severity.value }}**.{% if spec.sunset_date %} Sunset: **{{ spec.sunset_date }}**.{% endif %}
+**Scope:** {{ n_files }} file(s), {{ n_calls }} call site(s). Applicable because `{{ spec.sdk_package }}=={{ detected_version }}` ∈ `{{ spec.affected_sdk_range }}`.
+
+### What changed
+| File | Role | Rule | Tier |
+|---|---|---|---|
+{% for row in change_rows -%}
+| `{{ row.file }}` | {{ row.role }} | `{{ row.rule_id }}` | {{ row.tier }} |
+{% endfor %}
+
+### Verification
+| Layer | Check | Result |
+|---|---|---|
+| L1 | ruff (new findings) | {{ l1_ruff_status }} |
+| L1 | pyright vs `{{ spec.sdk_package }}` (new errors) | {{ l1_types_status }} |
+| L1 | legacy symbol scan | {{ l1_legacy_status }} |
+| L2 | pytest base / patched (sandbox, no network) | {{ l2_status }} |
+| L3 | SDK signature / `TypedDict` / OpenAPI schema | {{ l3_status }} |
+| Eval hook | Non-determinism | {{ eval_status }} |
+
+### Not touched
+{% if skipped_items -%}
+{% for item in skipped_items -%}
+- {{ item }}
+{% endfor -%}
+{% else -%}
+- None
+{% endif %}
+
+### How to review
+Start with the "What changed" table. Reproduce locally: `patchwright verify --run {{ run_id }}`.
+<!-- patchwright:key={{ idem_key }} -->

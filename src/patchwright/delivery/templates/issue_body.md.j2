@@ -1,0 +1,20 @@
+## 🧭 Patchwright: manual migration required: `{{ spec.spec_id }}`
+
+**Why no automatic PR:** {{ reason }} (decided by: {{ decided_by }}).
+**Coupled surfaces detected:** {% if coupled_surfaces %}{{ coupled_surfaces | join(", ") }}{% else %}unspecified{% endif %}
+
+### Call sites
+| File:Line | Symbol | Wrapper chain | Confidence |
+|---|---|---|---|
+{% for site in call_sites -%}
+| `{{ site.span.file }}:{{ site.span.start_line }}` | `{{ site.symbol_path }}` | {% if site.wrapper_chain %}`{{ site.wrapper_chain | join(" -> ") }}`{% else %}—{% endif %} | {{ "%.2f" | format(site.confidence) }} |
+{% endfor %}
+
+### Migration guidance (from registry)
+{{ spec.blast_radius_hints.note or spec.title }}
+
+### Checklist
+- [ ] Review coupled surfaces ({{ coupled_surfaces | join(", ") if coupled_surfaces else "wrappers/runtime config" }})
+- [ ] Update tests / fixtures against target SDK `{{ spec.target_sdk_range }}`
+- [ ] Re-run `patchwright scan` after changes
+<!-- patchwright:key={{ idem_key }} -->

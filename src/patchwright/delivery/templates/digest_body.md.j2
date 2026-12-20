@@ -1,0 +1,10 @@
+## 📋 Patchwright: optional API updates digest
+
+The following `optional_feature` specifications apply to your dependency versions and are surfaced here for opt-in adoption (never auto-PR'd):
+
+{% for spec in optional_specs -%}
+- **`{{ spec.spec_id }}`** (`{{ spec.vendor.value }}` / `{{ spec.sdk_package }}`): {{ spec.title }}
+  - Applies to: `{{ spec.affected_sdk_range }}` → Target: `{{ spec.target_sdk_range }}`
+{% if spec.source_urls %}  - Reference: {{ spec.source_urls[0] }}{% endif %}
+{% endfor %}
+<!-- patchwright:key={{ idem_key }} -->
