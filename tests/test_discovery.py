@@ -76,7 +76,9 @@ def ask_factory():
     symbols = [s.symbol_path for s in report.call_sites]
     assert "openai.error.RateLimitError" in symbols
     assert symbols.count("openai.ChatCompletion.create") == 2
-    assert symbols.count("openai.OpenAI.chat.completions.create") == 2  # ask_v1_legacy_param + ask_factory
+    assert (
+        symbols.count("openai.OpenAI.chat.completions.create") == 2
+    )  # ask_v1_legacy_param + ask_factory
     # ask_v1_clean (line 15) must NOT appear
     assert not any(s.span.start_line == 15 for s in report.call_sites)
 

@@ -1,22 +1,29 @@
-"""Coordinates verification of one migration. Only L1 exists today; L2 and L3 slot in after it."""
+"""Coordinates verification of one migration. Runs L1 and L2; L3 slots in after them."""
 
 import hashlib
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 
-from patchwright.schemas.models import MigrationResult, Strict
+from patchwright.schemas.models import MigrationResult, PatchPlan, Strict
 from patchwright.verify.env_prep import EnvPrepError, prepare_environments
 from patchwright.verify.l1_static import L1Result, run_l1
+from patchwright.verify.l2 import L2Result, run_l2
 
 DEFAULT_WORK_DIR = Path.home() / ".cache" / "patchwright"
+MAX_REPAIR_ATTEMPTS = 3
+
+# The engine's REPAIR_LOOP step (ARCHITECTURE.md 6.4): edits the patched worktree using the failing
+# L1 output and returns the updated plan, or None if the proposed edit was rejected.
+RepairStep = Callable[[MigrationResult, L1Result], PatchPlan | None]
 
 
 class VerificationResult(Strict):
-    """L1-only result. `L1_PASS` is not permission to open a PR (that needs L2 and L3)."""
+    """`status` covers Phase A and L1; `l2` has its own status. Neither permits a PR without L3."""
 
     spec_id: str
     status: Literal["L1_PASS", "L1_FAIL", "ENV_FAILED"]
@@ -24,6 +31,7 @@ class VerificationResult(Strict):
     base_sdk_resolved: str | None = None
     target_sdk_resolved: str | None = None
     l1: L1Result | None = None
+    l2: L2Result | None = None
     error: str | None = None
     warnings: list[str] = Field(default_factory=list)
     run_dir: str
@@ -61,18 +69,17 @@ def make_run_dir(work_dir: Path, patched_repo: Path, spec_id: str) -> Path:
 
 
 def _mirror_artifacts(
-    *,
-    verify_dir: Path,
-    artifact_dir: Path | None,
-    result: VerificationResult,
+    *, verify_dir: Path, artifact_dir: Path | None, result: VerificationResult
 ) -> None:
-    """Copy install logs and L1 verdict into runs/<run_id>/ when an orchestrator run dir is given."""
+    """Copy install logs, L2 artifacts and the verdict into runs/<run_id>/ when an orchestrator run dir is given."""
     if artifact_dir is None:
         return
     artifact_dir.mkdir(parents=True, exist_ok=True)
     install_log = verify_dir / "install.log"
     if install_log.is_file():
         shutil.copy2(install_log, artifact_dir / "install.log")
+    if result.l2 is not None:
+        shutil.copytree(verify_dir / "l2", artifact_dir, dirs_exist_ok=True)
     (artifact_dir / "l1_verification.json").write_text(
         json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -84,8 +91,9 @@ def verification_orchestration(
     work_dir: Path | None = None,
     *,
     artifact_dir: Path | None = None,
+    repair: RepairStep | None = None,
 ) -> VerificationResult:
-    """Prepare base-venv and target-venv, run L1 and return a structured result."""
+    """Prepare both venvs, run L1 (repairing it if needed), then L2 only once L1 passes."""
     base_repo, patched_repo = migration.base_repo.resolve(), migration.patched_repo.resolve()
     work_dir = (work_dir or DEFAULT_WORK_DIR).resolve()
     spec = migration.spec
@@ -102,19 +110,26 @@ def verification_orchestration(
         _mirror_artifacts(verify_dir=run_dir, artifact_dir=artifact_dir, result=res)
         return res
 
-    l1 = run_l1(
-        base_repo,
-        patched_repo,
-        changed_files,
-        spec.deterministic_codemod_rule,
-        envs.base_python,
-        envs.target_python,
-    )
+    rules, pythons = spec.deterministic_codemod_rule, (envs.base_python, envs.target_python)
+    l1 = run_l1(base_repo, patched_repo, changed_files, rules, *pythons)
+    attempts = 0
+    while not l1.ok and repair is not None and attempts < MAX_REPAIR_ATTEMPTS:
+        attempts += 1
+        plan = repair(migration, l1)
+        if plan is None:  # a rejected edit still uses up an attempt
+            continue
+        migration = migration.model_copy(update={"plan": plan})
+        changed_files = common["changed_files"] = get_changed_files(migration)
+        l1 = run_l1(base_repo, patched_repo, changed_files, rules, *pythons)
+
+    l2 = run_l2(base_repo, patched_repo, envs, spec, migration.plan, run_dir) if l1.ok else None
 
     res = VerificationResult(
         **common,
         status="L1_PASS" if l1.ok else "L1_FAIL",
         l1=l1,
+        l2=l2,
+        error=None if l1.ok else f"L1 failed after {attempts} repair attempts; L2 was not run",
         base_sdk_resolved=envs.base_sdk_resolved,
         target_sdk_resolved=envs.target_sdk_resolved,
         warnings=envs.warnings,

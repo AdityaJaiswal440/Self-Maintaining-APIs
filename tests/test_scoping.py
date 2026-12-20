@@ -33,9 +33,7 @@ def _stripe_pin_spec() -> ChangeSpec:
         severity=Severity.MANDATORY_BREAKING,
         affected_sdk_range=">=2.0.0",
         target_sdk_range=">=2.0.0",
-        pinned_api_versions=[
-            ApiVersionPin(header="Stripe-Version", affected_if="<2019-05-16")
-        ],
+        pinned_api_versions=[ApiVersionPin(header="Stripe-Version", affected_if="<2019-05-16")],
         blast_radius_hints=BlastRadiusHints(cross_boundary=True),
     )
 
@@ -121,7 +119,10 @@ openai = "^0.28.0"
     )
     # Wait: ^0.28.0 is >=0.28.0,<0.29.0 (entirely inside <1.0.0) -> APPLICABLE
     snap_inside = build_repo_snapshot(tmp_path)
-    assert evaluate_applicability(snap_inside, _openai_v1_spec()).status == ApplicabilityStatus.APPLICABLE
+    assert (
+        evaluate_applicability(snap_inside, _openai_v1_spec()).status
+        == ApplicabilityStatus.APPLICABLE
+    )
 
     # Now use straddling range >=0.28,<2.0 without lockfile -> UNCERTAIN
     (tmp_path / "pyproject.toml").write_text(
@@ -154,7 +155,9 @@ headers = {"Stripe-Version": "2022-11-15"}
         encoding="utf-8",
     )
     (tmp_path / ".env").write_text('STRIPE_VERSION="2024-01-01" # prod pin\n', encoding="utf-8")
-    (tmp_path / "config.yaml").write_text("payments:\n  stripe_version: '2024-06-20'\n", encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(
+        "payments:\n  stripe_version: '2024-06-20'\n", encoding="utf-8"
+    )
 
     snap = build_repo_snapshot(tmp_path)
     assert len(snap.api_pins) == 5

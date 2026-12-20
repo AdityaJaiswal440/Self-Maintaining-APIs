@@ -36,9 +36,7 @@ def _init_fixture_repo(case_dir: Path, tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("case_id", CASES)
-def test_o01_to_o05_match_oracle_and_pass_l1_ruff_and_legacy(
-    case_id: str, tmp_path: Path
-) -> None:
+def test_o01_to_o05_match_oracle_and_pass_l1_ruff_and_legacy(case_id: str, tmp_path: Path) -> None:
     case_dir = DEV_FIXTURES / case_id
     spec_id = (case_dir / "spec_id").read_text(encoding="utf-8").strip()
     expected = yaml.safe_load((case_dir / "expected.yaml").read_text(encoding="utf-8"))

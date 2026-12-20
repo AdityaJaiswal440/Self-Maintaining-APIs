@@ -6,9 +6,11 @@ package build scripts run outside the sandbox.
 
 import json
 import os
+import shutil
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from importlib.metadata import distributions
 from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -32,6 +34,9 @@ class Environments:
     base_sdk_resolved: str
     target_sdk_resolved: str
     warnings: list[str] = field(default_factory=list)
+    # The files both venvs were installed from, so L2 can rebuild them for Linux.
+    base_requirements: Path | None = None
+    target_requirements: Path | None = None
 
 
 def run_command(command: list[str], cwd: Path, log_path: Path) -> str:
@@ -105,7 +110,9 @@ def _export_poetry_lock(lock_path: Path, output: Path) -> Path:
             continue
         source = pkg.get("source")
         if isinstance(source, dict) and source.get("type") in {"directory", "file"}:
-            raise EnvPrepError(f"Local path dependencies are not supported in poetry.lock: {pkg.get('name')}")
+            raise EnvPrepError(
+                f"Local path dependencies are not supported in poetry.lock: {pkg.get('name')}"
+            )
         name, version = pkg.get("name"), pkg.get("version")
         if isinstance(name, str) and isinstance(version, str):
             lines.append(f"{name}=={version}")
@@ -132,7 +139,9 @@ def _export_pipfile_lock(lock_path: Path, output: Path) -> Path:
             if not isinstance(meta, dict):
                 continue
             if meta.get("path") or meta.get("editable"):
-                raise EnvPrepError(f"Local path dependencies are not supported in Pipfile.lock: {name}")
+                raise EnvPrepError(
+                    f"Local path dependencies are not supported in Pipfile.lock: {name}"
+                )
             version = meta.get("version")
             if isinstance(version, str) and version.startswith("=="):
                 lines.append(f"{name}{version}")
@@ -144,12 +153,7 @@ def _export_pipfile_lock(lock_path: Path, output: Path) -> Path:
     return output
 
 
-def _flatten_requirements(
-    req_path: Path,
-    *,
-    visited: set[Path],
-    lines_out: list[str],
-) -> None:
+def _flatten_requirements(req_path: Path, *, visited: set[Path], lines_out: list[str]) -> None:
     resolved = req_path.resolve()
     if resolved in visited:
         raise EnvPrepError(f"Cyclic -r/-c requirement include: {req_path}")
@@ -162,9 +166,7 @@ def _flatten_requirements(
             if len(parts) != 2:
                 raise EnvPrepError(f"Malformed requirement include line: {line}")
             _flatten_requirements(
-                (resolved.parent / parts[1].strip()),
-                visited=visited,
-                lines_out=lines_out,
+                (resolved.parent / parts[1].strip()), visited=visited, lines_out=lines_out
             )
         else:
             lines_out.append(line)
@@ -208,7 +210,14 @@ def base_requirements(repo: Path, run_dir: Path, log_path: Path) -> Path:
     flattened_path.write_text("\n".join(flattened) + "\n", encoding="utf-8")
     reject_local_dependencies(flattened_path)
     check_fully_pinned(flattened_path)
-    return flattened_path if any(line.startswith(("-r ", "--requirement ", "-c ", "--constraint ")) for line in requirement_lines(requirements)) else requirements
+    return (
+        flattened_path
+        if any(
+            line.startswith(("-r ", "--requirement ", "-c ", "--constraint "))
+            for line in requirement_lines(requirements)
+        )
+        else requirements
+    )
 
 
 def reject_local_dependencies(requirements: Path) -> None:
@@ -333,4 +342,55 @@ def prepare_environments(repo: Path, run_dir: Path, spec: ChangeSpec) -> Environ
     target_version = get_installed_version(target_python, spec.sdk_package, repo, log_path)
     check_version(spec.sdk_package, target_version, spec.target_sdk_range, "Target")
 
-    return Environments(base_python, target_python, base_version, target_version, warnings)
+    return Environments(
+        base_python,
+        target_python,
+        base_version,
+        target_version,
+        warnings,
+        requirements,
+        target_requirements,
+    )
+
+
+def create_sandbox_venv(
+    venv_dir: Path,
+    requirements: Path | None,
+    python_version: str,
+    uv_platform: str,
+    sdk: tuple[str, str],
+    host_python: Path,
+    repo: Path,
+    log_path: Path,
+) -> Path:
+    """Build a venv for the Linux sandbox, where it is mounted at /venv.
+
+    The host venvs cannot be mounted instead: their interpreter links and compiled packages
+    belong to the host, which may be macOS. uv only unpacks Linux wheels here, it runs nothing.
+    """
+    if requirements is None:
+        raise EnvPrepError("No requirements file to build the sandbox environment from")
+    shutil.rmtree(venv_dir, ignore_errors=True)
+    packages = venv_dir / "lib" / f"python{python_version}" / "site-packages"
+    packages.mkdir(parents=True)
+    command = ["uv", "pip", "install", "--python", str(host_python), "--target", str(packages)]
+    command += ["--python-version", python_version, "--python-platform", uv_platform]
+    command += ["--only-binary", ":all:", "-r", str(requirements)]
+    run_command(command, repo, log_path)
+
+    name, version = sdk
+    installed = {canonicalize_name(d.name): d.version for d in distributions(path=[str(packages)])}
+    if installed.get(canonicalize_name(name)) != version:
+        raise EnvPrepError(f"The sandbox environment does not contain {name}=={version}")
+
+    # Same layout as a real venv, but pointing at the interpreter inside the sandbox image.
+    interpreter = f"/usr/local/bin/python{python_version}"
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/local/bin\n")
+    (venv_dir / "bin").mkdir()
+    (venv_dir / "bin" / "python").symlink_to(interpreter)
+    pytest_script = venv_dir / "bin" / "pytest"
+    pytest_script.write_text(
+        "#!/venv/bin/python\nimport sys\nfrom pytest import console_main\nsys.exit(console_main())\n"
+    )
+    pytest_script.chmod(0o755)
+    return venv_dir
