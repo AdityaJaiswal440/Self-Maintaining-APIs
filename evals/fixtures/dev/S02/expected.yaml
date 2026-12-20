@@ -1,0 +1,7 @@
+case_id: S02
+vendor: stripe
+class: alias
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - invoicing.py

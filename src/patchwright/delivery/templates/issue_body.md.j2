@@ -12,6 +12,19 @@
 
 ### Migration guidance (from registry)
 {{ spec.blast_radius_hints.note or spec.title }}
+{% if scaffold %}
+
+```text
+{{ scaffold }}
+```
+{% endif %}
+{% if evidence_signals %}
+
+### Cross-boundary evidence
+{% for sig in evidence_signals -%}
+- {{ sig }}
+{% endfor %}
+{% endif %}
 
 ### Checklist
 - [ ] Review coupled surfaces ({{ coupled_surfaces | join(", ") if coupled_surfaces else "wrappers/runtime config" }})

@@ -1,0 +1,8 @@
+case_id: S09
+vendor: stripe
+class: cross_boundary_spec_level
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_decided_by: spec
+expected_tokens: 0
+expected_files: []

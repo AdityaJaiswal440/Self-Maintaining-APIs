@@ -1,0 +1,8 @@
+case_id: O06
+vendor: openai
+class: dynamic_kwargs
+expected_action: AUTO_PR
+expected_pr_draft: false
+tier: B_llm
+expected_files:
+  - client.py

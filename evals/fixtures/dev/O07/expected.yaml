@@ -1,0 +1,9 @@
+case_id: O07
+vendor: openai
+class: stale_mock
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_stale_mock: STALE_MOCK_RESOLVED
+expected_files:
+  - app.py
+  - test_app.py

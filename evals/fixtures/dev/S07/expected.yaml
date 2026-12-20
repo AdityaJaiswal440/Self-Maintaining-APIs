@@ -1,0 +1,7 @@
+case_id: S07
+vendor: stripe
+class: mocked_ci_false_positive
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_l3_blocked: true
+expected_files: []

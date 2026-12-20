@@ -1,0 +1,7 @@
+case_id: S04
+vendor: stripe
+class: version_pin
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - config.py

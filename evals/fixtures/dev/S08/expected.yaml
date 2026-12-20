@@ -1,0 +1,7 @@
+case_id: S08
+vendor: stripe
+class: cross_boundary
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_tokens: 0
+expected_files: []

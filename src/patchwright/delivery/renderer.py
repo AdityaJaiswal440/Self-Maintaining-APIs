@@ -75,6 +75,8 @@ def render_guided_issue_body(
     call_sites: list[CallSiteEvidence],
     coupled_surfaces: list[str],
     idem_key: str,
+    scaffold: str = "",
+    evidence_signals: list[str] | None = None,
 ) -> str:
     """Render the Section 6.7 Guided Issue markdown body."""
     env = _jinja_env()
@@ -86,6 +88,8 @@ def render_guided_issue_body(
         call_sites=call_sites,
         coupled_surfaces=coupled_surfaces,
         idem_key=idem_key,
+        scaffold=scaffold,
+        evidence_signals=evidence_signals or [],
     )
 
 

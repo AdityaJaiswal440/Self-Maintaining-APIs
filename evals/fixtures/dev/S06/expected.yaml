@@ -1,0 +1,9 @@
+case_id: S06
+vendor: stripe
+class: stale_mock_ci_trap
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_stale_mock: STALE_MOCK_RESOLVED
+expected_files:
+  - payments.py
+  - test_payments.py

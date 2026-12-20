@@ -1,0 +1,7 @@
+case_id: S10
+vendor: stripe
+class: raw_http
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_raw_http: true
+expected_files: []

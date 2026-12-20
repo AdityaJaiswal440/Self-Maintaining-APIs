@@ -6,11 +6,13 @@ from typing import Annotated
 import typer
 
 from patchwright import __version__
+from patchwright.blast import build_migration_scaffold, classify_blast_radius
 from patchwright.delivery import (
     apply_patch_plan,
     commit_patch_plan,
     compute_idempotency_key,
     render_digest_issue_body,
+    render_guided_issue_body,
     render_pr_body,
     worktree_diff,
     worktree_session,
@@ -20,13 +22,16 @@ from patchwright.orchestrator import PatchwrightError, RunOrchestrator, ensure_c
 from patchwright.patch import apply_proactive_test_sync, build_tier_a_patch_plan
 from patchwright.registry.compiler import build_registry, draft_rule
 from patchwright.registry.loader import load_specs_from_registry
-from patchwright.schemas import PipelineState, Severity
+from patchwright.schemas import BlastClass, MigrationResult, PipelineState, Severity
 from patchwright.scoping.evaluator import (
     ApplicabilityStatus,
     build_repo_snapshot,
     evaluate_applicability,
 )
-from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result
+from patchwright.verify.env_prep import EnvPrepError, prepare_environments
+from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
+from patchwright.verify.l2 import run_l2
+from patchwright.verify.l3_contract import build_verification_report, run_l3
 
 app = typer.Typer(
     name="patchwright",
@@ -93,8 +98,15 @@ def run(
     runs_dir: Annotated[
         Path, typer.Option("--runs-dir", help="Directory for immutable run artifacts.")
     ] = Path("runs"),
+    full_verify: Annotated[
+        bool,
+        typer.Option(
+            "--full-verify",
+            help="Run full L1 + L2 Docker sandbox + L3 contract verification inside dual venvs.",
+        ),
+    ] = False,
 ) -> None:
-    """Execute the Patchwright migration pipeline (Phase 2 deterministic dry-run)."""
+    """Execute the Patchwright migration pipeline."""
     if not dry_run:
         typer.secho(
             "Live GitHub PR delivery arrives in Phase 5; pass --dry-run for local verified artifacts.",
@@ -169,12 +181,54 @@ def run(
         typer.echo(f"Skipped (0 affected call sites). Run artifacts: {orch.run_dir}")
         return
 
-    orch.transition(PipelineState.BLAST_RADIUS_EVALUATED, reason="tier_a_eligible_check")
+    assessment = classify_blast_radius(
+        repo_root=repo,
+        spec=spec,
+        discovery=discovery,
+        scoping_decision=decision,
+    )
+    orch.write_artifact("blast_radius.json", assessment.model_dump(mode="json"))
+    orch.transition(
+        PipelineState.BLAST_RADIUS_EVALUATED,
+        reason=f"verdict={assessment.verdict.value}",
+        metadata={"decided_by": assessment.decided_by, "signals": len(assessment.signals)},
+    )
+
+    if assessment.verdict == BlastClass.SKIP_NOT_APPLICABLE:
+        orch.transition(PipelineState.SKIPPED_NOT_APPLICABLE, reason="blast_skip_not_applicable")
+        orch.emit_report(status="SKIPPED_NOT_APPLICABLE", summary=assessment.rationale)
+        typer.echo(f"Skipped. Run artifacts: {orch.run_dir}")
+        return
+
+    if assessment.verdict == BlastClass.GUIDED_ISSUE_ONLY:
+        orch.transition(PipelineState.GUIDED_ISSUE, reason=assessment.rationale)
+        idem = compute_idempotency_key(repo_sha=head_sha, spec=spec, config={"dry_run": True})
+        issue_md = render_guided_issue_body(
+            spec=spec,
+            reason=assessment.rationale,
+            decided_by=assessment.decided_by,
+            call_sites=matched_sites,
+            coupled_surfaces=spec.blast_radius_hints.coupled_surfaces,
+            idem_key=idem,
+            scaffold=build_migration_scaffold(spec),
+            evidence_signals=[
+                f"[{s.kind}] {s.file or '-'}:{s.line or '-'} — {s.evidence}"
+                for s in assessment.signals
+            ],
+        )
+        orch.write_artifact("issue_body.md", issue_md)
+        orch.emit_report(
+            status="GUIDED_ISSUE",
+            summary=f"Auto-PR suppressed ({assessment.decided_by}); Guided Issue emitted.",
+        )
+        typer.echo(f"Guided Issue written to {orch.run_dir / 'issue_body.md'}")
+        return
+
     plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=discovery)
     plan = apply_proactive_test_sync(repo_root=repo, spec=spec, plan=plan)
 
     if not plan.patches:
-        orch.abort_fail_closed("No deterministic patches produced (Tier-B / Blast Router in Phase 3-4)")
+        orch.abort_fail_closed("No deterministic patches produced (Tier-B required in Phase 4)")
         typer.echo(f"Aborted (no deterministic patches). Run artifacts: {orch.run_dir}")
         raise typer.Exit(code=1)
 
@@ -191,48 +245,153 @@ def run(
         orch.transition(PipelineState.PATCH_APPLIED, reason="applied_in_worktree")
 
         changed_py = [p.file for p in plan.patches if p.file.endswith((".py", ".pyi"))]
-        ruff_res = check_ruff(repo.resolve(), wt, changed_py)
-        legacy_res = make_result(
-            "legacy_symbols",
-            legacy_symbol_findings(wt, spec.deterministic_codemod_rule, changed_py),
+        idem = compute_idempotency_key(repo_sha=base_sha, spec=spec, config={"dry_run": True})
+        detected_ver = (
+            (
+                decision.matched_sdk.resolved_version
+                or decision.matched_sdk.declared_spec
+                or "unknown"
+            )
+            if decision.matched_sdk
+            else "unknown"
+        )
+
+        if not full_verify:
+            ruff_res = check_ruff(repo.resolve(), wt, changed_py)
+            legacy_res = make_result(
+                "legacy_symbols",
+                legacy_symbol_findings(wt, spec.deterministic_codemod_rule, changed_py),
+            )
+            orch.transition(
+                PipelineState.VERIFY_L1,
+                reason="l1_ruff_and_legacy_checked",
+                metadata={"ruff_ok": ruff_res.ok, "legacy_ok": legacy_res.ok},
+            )
+            if not (ruff_res.ok and legacy_res.ok):
+                orch.abort_fail_closed(
+                    "L1 static check failed",
+                    details=f"ruff: {ruff_res.summary}\nlegacy: {legacy_res.summary}",
+                )
+                raise typer.Exit(code=1)
+
+            pr_md = render_pr_body(
+                spec=spec,
+                plan=plan,
+                run_id=orch.run_id,
+                idem_key=idem,
+                detected_version=detected_ver,
+                l1_ruff_status="✅ 0",
+                l1_types_status="⚪ skipped (pass --full-verify for dual-venv pyright + L2 + L3)",
+                l1_legacy_status="✅ 0",
+            )
+            orch.write_artifact("diff.patch", diff_text)
+            orch.write_artifact("pr_body.md", pr_md)
+            orch.emit_report(
+                status="DRY_RUN_L1_VERIFIED",
+                summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files).",
+            )
+            typer.echo(f"Dry-run complete ({orch.run_id}): artifacts at {orch.run_dir}")
+            return
+
+        # Full L1 -> L2 -> L3 verification path
+        _mig = MigrationResult(base_repo=repo.resolve(), patched_repo=wt, spec=spec, plan=plan)
+        try:
+            envs = prepare_environments(_mig.base_repo, orch.run_dir, spec)
+        except EnvPrepError as exc:
+            orch.abort_fail_closed("Environment prep failed", details=str(exc))
+            raise typer.Exit(code=1) from exc
+
+        l1_res = run_l1(
+            _mig.base_repo,
+            wt,
+            [p.file for p in plan.patches],
+            spec.deterministic_codemod_rule,
+            envs.base_python,
+            envs.target_python,
         )
         orch.transition(
             PipelineState.VERIFY_L1,
-            reason="l1_ruff_and_legacy_checked",
-            metadata={"ruff_ok": ruff_res.ok, "legacy_ok": legacy_res.ok},
+            reason="full_l1_complete",
+            metadata={"ok": l1_res.ok},
         )
-        if not (ruff_res.ok and legacy_res.ok):
-            orch.abort_fail_closed(
-                "L1 static check failed",
-                details=f"ruff: {ruff_res.summary}\nlegacy: {legacy_res.summary}",
-            )
+        if not l1_res.ok:
+            orch.abort_fail_closed("L1 static check failed")
             raise typer.Exit(code=1)
 
-        idem = compute_idempotency_key(
-            repo_sha=base_sha, spec=spec, config={"dry_run": True}
+        orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")
+        l2_res = run_l2(_mig.base_repo, wt, envs, spec, plan, orch.run_dir)
+        orch.write_artifact("l2_result.json", l2_res.model_dump(mode="json"))
+        if l2_res.status not in ("L2_PASS", "STALE_MOCK_RESOLVED", "BASE_BROKEN"):
+            orch.abort_fail_closed(f"L2 verification failed ({l2_res.status})")
+            raise typer.Exit(code=1)
+
+        orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
+        l3_res = run_l3(
+            spec=spec,
+            plan=plan,
+            patched_repo=wt,
+            target_python=envs.target_python,
         )
-        detected_ver = (
-            (decision.matched_sdk.resolved_version or decision.matched_sdk.declared_spec or "unknown")
-            if decision.matched_sdk
-            else "unknown"
+        report = build_verification_report(
+            base_sdk_resolved=envs.base_sdk_resolved,
+            target_sdk_resolved=envs.target_sdk_resolved,
+            l1_ruff=l1_res.ruff,
+            l1_types=l1_res.types,
+            l2=l2_res,
+            l3=l3_res,
+        )
+        orch.write_artifact("verification_report.json", report.model_dump(mode="json"))
+
+        if report.verdict == "FAIL_CLOSED":
+            orch.transition(PipelineState.GUIDED_ISSUE, reason="l3_downgraded_to_guided_issue")
+            issue_md = render_guided_issue_body(
+                spec=spec,
+                reason="; ".join(report.verdict_reasons) or "L3 contract verification failed",
+                decided_by="l3_contract",
+                call_sites=matched_sites,
+                coupled_surfaces=spec.blast_radius_hints.coupled_surfaces,
+                idem_key=idem,
+                scaffold=build_migration_scaffold(spec),
+                evidence_signals=[
+                    f"[{c.method}] {c.call_id}: {c.detail}"
+                    for c in report.l3_checks
+                    if not c.ok
+                ],
+            )
+            orch.write_artifact("issue_body.md", issue_md)
+            orch.emit_report(
+                status="GUIDED_ISSUE_DOWNGRADE",
+                summary=f"L3 blocked Auto-PR for {spec.spec_id}; Guided Issue written.",
+            )
+            typer.echo(f"L3 blocked Auto-PR; Guided Issue written to {orch.run_dir / 'issue_body.md'}")
+            return
+
+        is_draft = report.verdict == "PASS_DRAFT_ONLY"
+        orch.transition(
+            PipelineState.PR_DRAFT_OPENED if is_draft else PipelineState.PR_OPENED,
+            reason=f"verdict={report.verdict}",
         )
         pr_md = render_pr_body(
             spec=spec,
             plan=plan,
             run_id=orch.run_id,
             idem_key=idem,
-            detected_version=detected_ver,
-            l1_ruff_status="✅ 0",
-            l1_types_status="⚪ skipped (run full verify in Phase 3)",
-            l1_legacy_status="✅ 0",
+            detected_version=envs.base_sdk_resolved or detected_ver,
+            is_draft=is_draft,
+            l1_ruff_status="✅ 0" if l1_res.ruff.ok else f"❌ {l1_res.ruff.new_errors}",
+            l1_types_status="✅ 0" if l1_res.types.ok else f"❌ {l1_res.types.new_errors}",
+            l1_legacy_status="✅ 0" if l1_res.legacy_symbols.ok else "❌ legacy",
+            l2_status=f"✅ {l2_res.status}" if l2_res.ok else f"⚠️ {l2_res.status}",
+            l3_status=f"✅ {len(l3_res.checks)}/{len(l3_res.checks)} checks",
+            eval_status=report.nondeterminism_eval.status,
         )
         orch.write_artifact("diff.patch", diff_text)
         orch.write_artifact("pr_body.md", pr_md)
         orch.emit_report(
-            status="DRY_RUN_L1_VERIFIED",
-            summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files).",
+            status=report.verdict,
+            summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
-        typer.echo(f"Dry-run complete ({orch.run_id}): artifacts at {orch.run_dir}")
+        typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
 
 
 @app.command()
