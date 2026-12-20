@@ -19,6 +19,31 @@
       "path": "openai/openai-v1-chat-completions.json",
       "sha256": "7ebaa597133838816144f6c382ea69899c67e4833ec08cf693d776aa8c8ea97d",
       "signature_b64": null
+    },
+    "stripe-api-version-pin": {
+      "path": "stripe/stripe-api-version-pin.json",
+      "sha256": "c90af981b77fd154b5dee85d30ed770273b18a2c308fc4e4c0218b52ff6eedcd",
+      "signature_b64": null
+    },
+    "stripe-charges-to-paymentintents": {
+      "path": "stripe/stripe-charges-to-paymentintents.json",
+      "sha256": "7c5c9079e48159d5f254c3d11c13d85a82a3b886becb32cd35560be8d7834946",
+      "signature_b64": null
+    },
+    "stripe-client-migration": {
+      "path": "stripe/stripe-client-migration.json",
+      "sha256": "1daf2014004697cf5004ed8c1f2a75be9da62c8a1b10fd9a3f85322770ed7db4",
+      "signature_b64": null
+    },
+    "stripe-invoice-billing-rename": {
+      "path": "stripe/stripe-invoice-billing-rename.json",
+      "sha256": "c6217489b3990ffccfa7e944df91f2df02dc5440a52c44f7f4567dd764e53322",
+      "signature_b64": null
+    },
+    "stripe-paymentintent-source-rename": {
+      "path": "stripe/stripe-paymentintent-source-rename.json",
+      "sha256": "15bfec0e9d8ac6b4f1b88f1428c7a839a94c502993a9c5b22964db6ef3e24c05",
+      "signature_b64": null
     }
   },
   "schema_version": "1"

@@ -1,0 +1,43 @@
+spec_id: stripe-api-version-pin
+schema_version: "1"
+vendor: stripe
+sdk_package: stripe
+title: Bump legacy Stripe-Version pin (<2024-06-20) to 2024-06-20
+severity: mandatory_breaking
+affected_sdk_range: ">=5.0.0"
+target_sdk_range: ">=10.0.0"
+pinned_api_versions:
+  - header: Stripe-Version
+    affected_if: "<2024-06-20"
+    replace_with: "2024-06-20"
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals:
+    - webhook_handler
+    - tok_literal_in_js
+    - charge_id_column
+  note: Backend-only Stripe-Version pin upgrade to 2024-06-20.
+deterministic_codemod_rule:
+  - rule_id: st-pin-001
+    kind: replace_api_version_pin
+    match_symbol: stripe.api_version
+    new_symbol: "2024-06-20"
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: st-pin-002
+    kind: replace_api_version_pin
+    match_symbol: Stripe-Version
+    new_symbol: "2024-06-20"
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+nondeterministic_behavior: false
+source_urls:
+  - https://docs.stripe.com/api/versioning

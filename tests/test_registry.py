@@ -41,6 +41,11 @@ def test_committed_openai_registry_loads_and_has_flattened_schema() -> None:
         "openai-max-completion-tokens",
         "openai-model-retire-gpt-4-0613",
         "openai-structured-outputs-feature",
+        "stripe-charges-to-paymentintents",
+        "stripe-invoice-billing-rename",
+        "stripe-paymentintent-source-rename",
+        "stripe-client-migration",
+        "stripe-api-version-pin",
     }
 
     v1_spec = by_id["openai-v1-chat-completions"]
@@ -54,6 +59,16 @@ def test_committed_openai_registry_loads_and_has_flattened_schema() -> None:
 
     opt_spec = by_id["openai-structured-outputs-feature"]
     assert opt_spec.severity == Severity.OPTIONAL_FEATURE
+
+    charges_spec = by_id["stripe-charges-to-paymentintents"]
+    assert charges_spec.blast_radius_hints.cross_boundary is True
+    assert "NEVER_AUTOAPPLY" in charges_spec.deterministic_codemod_rule[0].preconditions
+
+    inv_spec = by_id["stripe-invoice-billing-rename"]
+    assert inv_spec.contract_schema_delta is not None
+    assert inv_spec.contract_schema_delta.request_body_schema is not None
+    assert "$ref" not in json.dumps(inv_spec.contract_schema_delta.request_body_schema)
+    assert "collection_method" in inv_spec.contract_schema_delta.request_body_schema["properties"]
 
 
 def test_tampered_bundle_rejected_with_exit_code_3(tmp_path: Path) -> None:

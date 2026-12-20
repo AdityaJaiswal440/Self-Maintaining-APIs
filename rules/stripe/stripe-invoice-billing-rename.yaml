@@ -1,0 +1,45 @@
+spec_id: stripe-invoice-billing-rename
+schema_version: "1"
+vendor: stripe
+sdk_package: stripe
+title: Replace deprecated Invoice.create billing parameter with collection_method
+severity: mandatory_breaking
+affected_sdk_range: ">=5.0.0"
+target_sdk_range: ">=10.0.0"
+pinned_api_versions: []
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals:
+    - webhook_handler
+    - tok_literal_in_js
+    - charge_id_column
+  note: Localized Invoice.create parameter rename (billing -> collection_method).
+deterministic_codemod_rule:
+  - rule_id: st-inv-001
+    kind: rename_kwarg
+    match_symbol: stripe.Invoice.create
+    new_symbol: stripe.Invoice.create
+    kwarg_map:
+      billing: collection_method
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: true
+openapi:
+  old_spec: ../_specs/stripe_v2019.yaml
+  new_spec: ../_specs/stripe_v2024.yaml
+contract_schema_delta:
+  openapi_operation_id: createInvoice
+  http_method: POST
+  path: /v1/invoices
+  removed_request_params:
+    - billing
+  added_required_request_params: []
+  renamed_request_params:
+    billing: collection_method
+nondeterministic_behavior: false
+source_urls:
+  - https://docs.stripe.com/api/invoices/create

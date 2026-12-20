@@ -1,0 +1,53 @@
+spec_id: stripe-client-migration
+schema_version: "1"
+vendor: stripe
+sdk_package: stripe
+title: Migrate single-module global stripe.api_key and Customer.create to StripeClient
+severity: mandatory_breaking
+affected_sdk_range: ">=5.0.0"
+target_sdk_range: ">=10.0.0"
+pinned_api_versions: []
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: false
+  conditional: false
+  coupled_surfaces: []
+  escalate_if_repo_signals:
+    - webhook_handler
+    - tok_literal_in_js
+    - charge_id_column
+  note: Single-module global stripe.api_key -> StripeClient(api_key=...) migration.
+deterministic_codemod_rule:
+  - rule_id: st-cli-001
+    kind: global_to_client
+    match_symbol: stripe.api_key
+    new_symbol: "StripeClient(api_key=...)"
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions:
+      - single_client_module
+    paired_test_rewrites: false
+  - rule_id: st-cli-002
+    kind: rename_attr_path
+    match_symbol: stripe.Customer.create
+    new_symbol: client.v1.customers.create
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions:
+      - single_client_module
+      - no_cross_module_global_stripe_config
+      - wrap_kwargs_in_params
+    paired_test_rewrites: true
+openapi:
+  new_spec: ../_specs/stripe_v2024.yaml
+contract_schema_delta:
+  openapi_operation_id: createCustomer
+  http_method: POST
+  path: /v1/customers
+  removed_request_params: []
+  added_required_request_params: []
+  renamed_request_params: {}
+nondeterministic_behavior: false
+source_urls:
+  - https://github.com/stripe/stripe-python/wiki/v1-namespace-in-StripeClient

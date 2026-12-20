@@ -1,0 +1,93 @@
+openapi: "3.0.3"
+info:
+  title: Stripe API Subset (Modern 2024-06-20)
+  version: "2024-06-20"
+paths:
+  /v1/payment_intents:
+    post:
+      operationId: createPaymentIntent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PaymentIntentCreateRequest"
+  /v1/invoices:
+    post:
+      operationId: createInvoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvoiceCreateRequest"
+  /v1/customers:
+    post:
+      operationId: createCustomer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CustomerCreateRequest"
+components:
+  schemas:
+    PaymentIntentMetadata:
+      type: object
+      additionalProperties:
+        type: string
+    PaymentIntentCreateRequest:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+        payment_method:
+          type: string
+        customer:
+          type: string
+        description:
+          type: string
+        confirm:
+          type: boolean
+        metadata:
+          $ref: "#/components/schemas/PaymentIntentMetadata"
+    InvoiceCreateRequest:
+      type: object
+      required: [customer]
+      additionalProperties: false
+      properties:
+        customer:
+          type: string
+        collection_method:
+          type: string
+          enum: [charge_automatically, send_invoice]
+        currency:
+          type: string
+        description:
+          type: string
+        days_until_due:
+          type: integer
+        default_source:
+          type: string
+        default_payment_method:
+          type: string
+        metadata:
+          $ref: "#/components/schemas/PaymentIntentMetadata"
+    CustomerCreateRequest:
+      type: object
+      required: []
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        metadata:
+          $ref: "#/components/schemas/PaymentIntentMetadata"

@@ -1,0 +1,80 @@
+openapi: "3.0.3"
+info:
+  title: Stripe API Subset (Legacy 2019-05-16)
+  version: "2019-05-16"
+paths:
+  /v1/charges:
+    post:
+      operationId: createCharge
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChargeCreateRequest"
+  /v1/payment_intents:
+    post:
+      operationId: createPaymentIntent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PaymentIntentCreateRequestLegacy"
+  /v1/invoices:
+    post:
+      operationId: createInvoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvoiceCreateRequestLegacy"
+components:
+  schemas:
+    ChargeCreateRequest:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+        source:
+          type: string
+        customer:
+          type: string
+        description:
+          type: string
+    PaymentIntentCreateRequestLegacy:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+        source:
+          type: string
+        customer:
+          type: string
+        description:
+          type: string
+    InvoiceCreateRequestLegacy:
+      type: object
+      required: [customer]
+      additionalProperties: false
+      properties:
+        customer:
+          type: string
+        billing:
+          type: string
+          enum: [charge_automatically, send_invoice]
+        tax_percent:
+          type: number
+        description:
+          type: string

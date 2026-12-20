@@ -1,0 +1,51 @@
+spec_id: stripe-charges-to-paymentintents
+schema_version: "1"
+vendor: stripe
+sdk_package: stripe
+title: Charges API integration replaced by PaymentIntents (SCA / 3DS)
+severity: mandatory_breaking
+affected_sdk_range: ">=2.0.0"
+target_sdk_range: ">=2.0.0"
+pinned_api_versions:
+  - header: Stripe-Version
+    affected_if: "<2019-05-16"
+    replace_with: null
+deprecation_date: null
+sunset_date: null
+blast_radius_hints:
+  cross_boundary: true
+  conditional: false
+  coupled_surfaces:
+    - frontend
+    - webhook
+    - db
+    - business_logic
+  escalate_if_repo_signals:
+    - webhook_handler
+    - tok_literal_in_js
+    - charge_id_column
+  note: Frontend must create PaymentMethods via Elements; handle requires_action/3DS; webhooks must move from charge.succeeded to payment_intent.succeeded.
+deterministic_codemod_rule:
+  - rule_id: st-001
+    kind: rename_attr_path
+    match_symbol: stripe.Charge.create
+    new_symbol: stripe.PaymentIntent.create
+    kwarg_map:
+      source: payment_method
+    drop_kwargs: []
+    preconditions:
+      - NEVER_AUTOAPPLY
+    paired_test_rewrites: false
+contract_schema_delta:
+  openapi_operation_id: null
+  http_method: POST
+  path: /v1/charges
+  removed_request_params: []
+  added_required_request_params:
+    - payment_method_types_or_automatic_payment_methods
+  renamed_request_params:
+    source: payment_method
+  request_body_schema: null
+nondeterministic_behavior: false
+source_urls:
+  - https://docs.stripe.com/payments/payment-intents/migration/charges
