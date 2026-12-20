@@ -1,0 +1,7 @@
+case_id: O02
+vendor: openai
+class: alias/instance
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - service.py

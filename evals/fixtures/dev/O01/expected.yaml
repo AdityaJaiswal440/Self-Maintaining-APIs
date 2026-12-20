@@ -1,0 +1,7 @@
+case_id: O01
+vendor: openai
+class: v0->v1
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - app.py

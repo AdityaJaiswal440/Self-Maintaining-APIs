@@ -1,0 +1,7 @@
+case_id: O04
+vendor: openai
+class: import rename
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - errors.py

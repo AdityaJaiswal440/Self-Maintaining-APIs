@@ -1,0 +1,7 @@
+case_id: O03
+vendor: openai
+class: global->client
+expected_action: AUTO_PR
+expected_pr_draft: false
+expected_files:
+  - worker.py
