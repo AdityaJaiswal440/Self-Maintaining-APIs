@@ -76,12 +76,14 @@ def test_legacy_symbols_follow_aliases_and_mock_targets_without_docstring_noise(
     tmp_path: Path,
 ) -> None:
     write(tmp_path, "a.py", "import openai as ai\nai.ChatCompletion.create()\n")
-    write(tmp_path, "b.py", 'from unittest.mock import patch\npatch("openai.ChatCompletion.create")\n')
+    write(
+        tmp_path, "b.py", 'from unittest.mock import patch\npatch("openai.ChatCompletion.create")\n'
+    )
     write(
         tmp_path,
         "c.py",
         '"""Migrated from openai.ChatCompletion.create."""\n'
-        '# openai.ChatCompletion.create\n'
+        "# openai.ChatCompletion.create\n"
         'msg = "Legacy openai.ChatCompletion.create was replaced"\n'
         "client.chat.completions.create()\n",
     )

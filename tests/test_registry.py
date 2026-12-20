@@ -113,16 +113,12 @@ target_sdk_range: ">=1.0.0"
     build_registry(rules_dir=rules_dir, out_dir=reg_dir, private_key_pem=priv_pem)
 
     # Valid key + strict passes
-    specs = load_specs_from_registry(
-        reg_dir / "index.json", public_key_pem=pub_pem, strict=True
-    )
+    specs = load_specs_from_registry(reg_dir / "index.json", public_key_pem=pub_pem, strict=True)
     assert len(specs) == 1
 
     # Wrong key fails
     with pytest.raises(RegistryIntegrityError, match="Ed25519"):
-        load_specs_from_registry(
-            reg_dir / "index.json", public_key_pem=wrong_pub_pem, strict=True
-        )
+        load_specs_from_registry(reg_dir / "index.json", public_key_pem=wrong_pub_pem, strict=True)
 
     # Strict mode without key fails even if signed
     with pytest.raises(RegistryIntegrityError, match="--strict"):
@@ -168,9 +164,7 @@ def test_recursive_schema_ref_does_not_infinite_loop() -> None:
                     "operationId": "testOp",
                     "requestBody": {
                         "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/Node"}
-                            }
+                            "application/json": {"schema": {"$ref": "#/components/schemas/Node"}}
                         }
                     },
                 }
@@ -239,7 +233,9 @@ contract_schema_delta:
         encoding="utf-8",
     )
 
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/oasdiff" if name == "oasdiff" else None)
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/local/bin/oasdiff" if name == "oasdiff" else None
+    )
 
     def _fake_run(cmd, **_kwargs):
         assert cmd[0] == "/usr/local/bin/oasdiff"

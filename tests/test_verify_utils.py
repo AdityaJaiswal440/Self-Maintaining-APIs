@@ -47,14 +47,18 @@ def test_target_upgrades_only_the_sdk(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "requests" in envs.warnings[0]
 
 
-def test_target_version_outside_range_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_target_version_outside_range_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake_uv(monkeypatch, target_version="0.29.0")
     repo, run_dir = make_dirs(tmp_path, "openai==0.28.1\n")
     with pytest.raises(utils.EnvPrepError, match="Target"):
         utils.prepare_environments(repo, run_dir, make_spec())
 
 
-def test_command_failure_is_raised_and_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_command_failure_is_raised_and_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(
         utils.subprocess,
         "run",
@@ -112,3 +116,56 @@ def test_corrupt_or_unsupported_lockfile_is_rejected(tmp_path: Path) -> None:
     (repo2 / "pdm.lock").write_text("", encoding="utf-8")
     with pytest.raises(utils.EnvPrepError, match="pdm.lock"):
         utils.base_requirements(repo2, run2, run2 / "log")
+
+
+def fake_linux_install(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> list[tuple[list[str], object]]:
+    """Stand in for uv, which unpacks Linux wheels into the --target directory."""
+    commands: list[tuple[list[str], object]] = []
+
+    def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        commands.append((command, options["cwd"]))
+        info = Path(command[command.index("--target") + 1]) / f"openai-{version}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Name: openai\nVersion: {version}\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(utils.subprocess, "run", run)
+    return commands
+
+
+def build_sandbox_venv(tmp_path: Path, requirements: Path | None) -> Path:
+    return utils.create_sandbox_venv(
+        tmp_path / "venv",
+        requirements,
+        "3.11",
+        "aarch64-unknown-linux-gnu",
+        ("openai", "0.28.1"),
+        Path("/host/python"),
+        tmp_path,
+        tmp_path / "log",
+    )
+
+
+def test_sandbox_venv_holds_linux_wheels_and_the_container_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = fake_linux_install(monkeypatch, "0.28.1")
+    venv = build_sandbox_venv(tmp_path, tmp_path / "base.txt")
+    command = commands[0][0]
+    assert command[command.index("--python-platform") + 1] == "aarch64-unknown-linux-gnu"
+    assert command[command.index("--only-binary") + 1] == ":all:"
+    assert (venv / "bin/python").readlink() == Path("/usr/local/bin/python3.11")
+    assert (venv / "bin/pytest").read_text().startswith("#!/venv/bin/python\n")
+    assert (venv / "bin/pytest").stat().st_mode & 0o111
+
+
+def test_sandbox_venv_must_match_the_verified_sdk_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_linux_install(monkeypatch, "0.27.0")
+    with pytest.raises(utils.EnvPrepError, match="0.28.1"):
+        build_sandbox_venv(tmp_path, tmp_path / "base.txt")
+    with pytest.raises(utils.EnvPrepError, match="No requirements"):
+        build_sandbox_venv(tmp_path, None)

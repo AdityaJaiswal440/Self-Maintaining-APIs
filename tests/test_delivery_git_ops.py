@@ -55,7 +55,9 @@ def _init_repo_with_legacy_openai(tmp_path: Path) -> Path:
 def test_worktree_applies_split_commits_without_touching_main(tmp_path: Path) -> None:
     repo = _init_repo_with_legacy_openai(tmp_path)
     orig_main_sha = _git(repo, "rev-parse", "main")
-    spec = load_specs_from_registry(Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"])[0]
+    spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"]
+    )[0]
 
     disc = PythonAdapter().discover(repo, [spec])
     plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=disc)
@@ -83,7 +85,9 @@ def test_worktree_applies_split_commits_without_touching_main(tmp_path: Path) ->
 def test_dirty_tree_aborts_before_worktree(tmp_path: Path) -> None:
     repo = _init_repo_with_legacy_openai(tmp_path)
     (repo / "chat.py").write_text("# dirty\n", encoding="utf-8")
-    spec = load_specs_from_registry(Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"])[0]
+    spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"]
+    )[0]
 
     with pytest.raises(DirtyWorktreeError) as exc_info, worktree_session(repo, spec):
         pass
@@ -92,7 +96,9 @@ def test_dirty_tree_aborts_before_worktree(tmp_path: Path) -> None:
 
 def test_structured_edit_sha256_verification_and_path_traversal(tmp_path: Path) -> None:
     repo = _init_repo_with_legacy_openai(tmp_path)
-    spec = load_specs_from_registry(Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"])[0]
+    spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"]
+    )[0]
     bad_plan = PatchPlan(
         plan_id="p",
         spec_id=spec.spec_id,
@@ -144,9 +150,7 @@ def test_structured_edit_sha256_verification_and_path_traversal(tmp_path: Path) 
 
         # Exact sha256 succeeds
         line1_sha = hashlib.sha256(b"import openai\n").hexdigest()
-        good_edit = stale_plan.patches[0].edits[0].model_copy(
-            update={"old_text_sha256": line1_sha}
-        )
+        good_edit = stale_plan.patches[0].edits[0].model_copy(update={"old_text_sha256": line1_sha})
         good_plan = stale_plan.model_copy(
             update={"patches": [stale_plan.patches[0].model_copy(update={"edits": [good_edit]})]}
         )
@@ -155,8 +159,12 @@ def test_structured_edit_sha256_verification_and_path_traversal(tmp_path: Path) 
 
 
 def test_idempotency_key_and_template_rendering(tmp_path: Path) -> None:
-    spec = load_specs_from_registry(Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"])[0]
-    opt = load_specs_from_registry(Path("registry/index.json"), spec_ids=["openai-structured-outputs-feature"])[0]
+    spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-v1-chat-completions"]
+    )[0]
+    opt = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-structured-outputs-feature"]
+    )[0]
 
     assert branch_name_for_spec(spec) == "self-maintain/openai/openai-v1-chat-completions"
     k1 = compute_idempotency_key(repo_sha="abc123", spec=spec, config={"dry_run": True})
