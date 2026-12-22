@@ -31,7 +31,11 @@ from patchwright.scoping.evaluator import (
 from patchwright.verify.env_prep import EnvPrepError, prepare_environments
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
 from patchwright.verify.l2 import run_l2
-from patchwright.verify.l3_contract import build_verification_report, run_l3
+from patchwright.verify.l3_contract import (
+    build_verification_report,
+    run_l3,
+    run_recorded_http_in_sandbox,
+)
 
 app = typer.Typer(
     name="patchwright",
@@ -326,12 +330,21 @@ def run(
             raise typer.Exit(code=1)
 
         orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
+        recorded, recorder_warnings = collect_recorded_requests(wt, orch.run_dir)
+        for warning in recorder_warnings:
+            typer.echo(f"WARNING: {warning}", err=True)
         l3_res = run_l3(
             spec=spec,
             plan=plan,
             patched_repo=wt,
             target_python=envs.target_python,
+            recorded_requests=recorded,
         )
+        if recorder_warnings:
+            l3_res = l3_res.model_copy(
+                update={"warnings": [*l3_res.warnings, *recorder_warnings]}
+            )
+        orch.write_artifact("l3_result.json", l3_res.model_dump(mode="json"))
         report = build_verification_report(
             base_sdk_resolved=envs.base_sdk_resolved,
             target_sdk_resolved=envs.target_sdk_resolved,
@@ -392,6 +405,21 @@ def run(
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
         typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
+
+
+def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
+    """Record the HTTP the patched repo's tests send, in the L2 target sandbox venv.
+
+    Returns (requests, warnings). If the recorder cannot run, no requests come back, so it can
+    never count as coverage, and the reason is returned as a warning. No traffic is not a warning.
+    """
+    venv = run_dir / "target-sandbox-venv"
+    if not venv.is_dir():
+        return [], [f"HTTP recorder skipped: target sandbox venv not found at {venv}"]
+    try:
+        return run_recorded_http_in_sandbox(patched_repo, venv, run_dir), []
+    except Exception as exc:  # noqa: BLE001 - any recorder failure becomes a warning, never a pass
+        return [], [f"HTTP recorder failed, so no recorded-traffic evidence was used: {exc}"]
 
 
 @app.command()
