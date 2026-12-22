@@ -69,6 +69,10 @@ def v1(body: str) -> str:
 
 
 REBOUND = {
+    "class-default-none-only-replaced-sometimes": v1(
+        "class Bot:\n    client = None\n\n    def connect(self):\n        self.client = OpenAI()\n\n"
+        f"    def ask(self, q):\n        return self.{CALL}\n"
+    ),
     "module-client-rebound": v1(
         f"client = OpenAI()\nclient = wrap(client)\n\n\ndef ask(q):\n    return {CALL}\n"
     ),
@@ -102,6 +106,10 @@ PROVEN = {
     ),
     "self-client": v1(
         "class Bot:\n    def __init__(self):\n        self.client = OpenAI()\n\n"
+        f"    def ask(self, q):\n        return self.{CALL}\n"
+    ),
+    "class-default-none-replaced-in-init": v1(
+        "class Bot:\n    client = None\n\n    def __init__(self):\n        self.client = OpenAI()\n\n"
         f"    def ask(self, q):\n        return self.{CALL}\n"
     ),
     "two-classes-with-different-clients": v1(

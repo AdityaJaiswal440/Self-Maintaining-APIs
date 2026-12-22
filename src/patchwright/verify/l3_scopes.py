@@ -276,13 +276,25 @@ class FileScopes:
         ]
         body_scope = next((self.scope_of[stmt] for stmt in owner.body), None)
         if body_scope is not None:
-            found += body_scope.bindings.get(name, [])
+            defaults = body_scope.bindings.get(name, [])
+            if any(self._always_set_by_init(owner, b) for b in found):  # `client = None` is gone
+                defaults = [b for b in defaults if not _is_none(b.value)]
+            found += defaults
         for base in owner.bases:
             if isinstance(base, ast.Name) and (known := self.bindings_of(base)):
                 for binding in known[1]:
                     if isinstance(binding.node, ast.ClassDef) and binding.node not in seen:
                         found += self._class_attribute(binding.node, name, (*seen, owner))
         return found
+
+    def _always_set_by_init(self, owner: ast.ClassDef, binding: Binding) -> bool:
+        """`self.x = ...` directly in the body of `__init__`, so every instance has it."""
+        method = self.parents.get(binding.node)
+        return (
+            isinstance(method, ast.FunctionDef)
+            and method.name == "__init__"
+            and self.parents[method] is owner
+        )
 
     # ---------- certainly assigned before use ----------
     def _surely_assigned(self, use: ast.Name, home: Scope) -> bool:
