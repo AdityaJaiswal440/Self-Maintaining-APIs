@@ -40,6 +40,7 @@ from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, mak
 from patchwright.verify.l2 import run_l2
 from patchwright.verify.l3_contract import (
     build_verification_report,
+    leftover_checks,
     run_l3,
     run_recorded_http_in_sandbox,
 )
@@ -327,6 +328,21 @@ def run(
         )
         if not l1_res.ok:
             orch.abort_fail_closed("L1 static check failed")
+            # L3 never runs now, so say here where old usage outside the plan is still left.
+            if leftovers := leftover_checks(spec, wt):
+                orch.transition(PipelineState.GUIDED_ISSUE, reason="l1_failed_with_old_usage_left")
+                issue_md = render_guided_issue_body(
+                    spec=spec,
+                    reason="L1 static check failed and old usage is left outside the plan",
+                    decided_by="l1_static",
+                    call_sites=matched_sites,
+                    coupled_surfaces=spec.blast_radius_hints.coupled_surfaces,
+                    idem_key=idem,
+                    scaffold=build_migration_scaffold(spec),
+                    evidence_signals=[f"{c.call_id}: {c.detail}" for c in leftovers],
+                )
+                orch.write_artifact("issue_body.md", issue_md)
+                typer.echo(f"L1 failed; Guided Issue written to {orch.run_dir / 'issue_body.md'}")
             raise typer.Exit(code=1)
 
         orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")

@@ -177,6 +177,15 @@ class FileScopes:
         home = self._home(node.id, self.scope_of[node])
         return (home, home.bindings[node.id]) if home else None
 
+    def origins(self, node: ast.expr) -> list[Binding]:
+        """Every binding a name or `self.x` may take its value from."""
+        if isinstance(node, ast.Name):
+            found = self.bindings_of(node)
+            return found[1] if found else []
+        if isinstance(node, ast.Attribute) and (owner := self.self_class(node.value)):
+            return self._class_attribute(owner, node.attr)
+        return []
+
     def resolve(self, node: ast.expr) -> Resolved | None:
         """What an expression provably refers to, or None if that cannot be proven."""
         return self._resolve(node, frozenset())

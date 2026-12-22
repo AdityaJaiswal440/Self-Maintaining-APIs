@@ -35,6 +35,7 @@ from patchwright.schemas import (
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_leftovers import find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_scopes import FileScopes
 from patchwright.verify.l3_sites import (
@@ -634,6 +635,37 @@ def _load_source_files(repo: Path) -> dict[str, FileScopes]:
     return files
 
 
+def leftover_checks(
+    spec: ChangeSpec,
+    patched_repo: Path,
+    files: dict[str, FileScopes] | None = None,
+    matched: dict[str, list[Occurrence]] | None = None,
+) -> list[ContractCheck]:
+    """Failed checks for old usage covered by the spec that the plan did not migrate."""
+    files = _load_source_files(patched_repo) if files is None else files
+    planned = {occ.node for occs in (matched or {}).values() for occ in occs if occ.node}
+    checks = [
+        ContractCheck(
+            call_id=f"leftover:{item.file}:{item.line}",
+            method="sdk_signature",
+            ok=False,
+            detail=f"Old usage outside the plan: {item.detail}",
+        )
+        for item in find_leftovers(files, spec, planned)
+    ]
+    for rel in python_files(patched_repo):
+        if rel in files or _is_test_file(rel) or Path(rel).name == "conftest.py":
+            continue
+        if spec.sdk_package.encode() in (patched_repo / rel).read_bytes():
+            detail = f"File uses {spec.sdk_package} but cannot be parsed, so it was not checked"
+            checks.append(
+                ContractCheck(
+                    call_id=f"leftover:{rel}:1", method="sdk_signature", ok=False, detail=detail
+                )
+            )
+    return checks
+
+
 def _response_checks(
     spec: ChangeSpec, matched: dict[str, list[Occurrence]], files: dict[str, FileScopes]
 ) -> list[ContractCheck]:
@@ -867,6 +899,7 @@ def run_l3(
     files = _load_source_files(patched_repo)
     probes, pin_checks, missing, matched = _collect_patched_probes(patched_repo, spec, plan, files)
     checks: list[ContractCheck] = _response_checks(spec, matched, files)
+    checks += leftover_checks(spec, patched_repo, files, matched)
     uncovered: list[str] = [c.call_id for c in checks]
     warnings: list[str] = []
 
