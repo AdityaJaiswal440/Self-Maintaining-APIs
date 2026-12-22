@@ -17,7 +17,9 @@ from pydantic import Field
 
 from patchwright.recorder_plugin.patchwright_recorder import read_recorded_requests
 from patchwright.schemas import (
+    CallSiteEvidence,
     ChangeSpec,
+    CodemodRule,
     ContractCheck,
     EvalHookResult,
     PatchPlan,
@@ -31,6 +33,13 @@ from patchwright.schemas import (
 )
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_sites import (
+    LineMap,
+    Occurrence,
+    PlannedSite,
+    build_line_map,
+    match_sites,
+)
 
 _CLIENT_CTORS: dict[str, str] = {
     "openai.OpenAI": "openai.OpenAI",
@@ -83,6 +92,8 @@ from typing import Any
 
 def _resolve_target(symbol: str) -> tuple[Any, bool]:
     """Return (callable_or_obj, needs_dummy_self)."""
+    if symbol.endswith(".__init__") and not symbol.startswith("stripe.StripeClient."):
+        return _resolve_target(symbol[: -len(".__init__")])[0], False  # the class is its own signature
     if symbol == "openai.OpenAI.chat.completions.create":
         mod = importlib.import_module("openai.resources.chat.completions")
         return mod.Completions.create, True
@@ -392,6 +403,12 @@ def _collect_module_assignments(tree: ast.Module) -> tuple[dict[str, str], dict[
                         resolved = aliases.get(callee, callee) if callee else None
                         if resolved in _CLIENT_CTORS:
                             var_types[target.id] = _CLIENT_CTORS[resolved]
+                elif isinstance(target, ast.Attribute) and isinstance(node.value, ast.Call):
+                    # self.client = OpenAI(...)
+                    callee = _dotted(node.value.func)
+                    resolved = aliases.get(callee, callee) if callee else None
+                    if resolved in _CLIENT_CTORS and (owner := _dotted(target)):
+                        var_types[owner] = _CLIENT_CTORS[resolved]
     return aliases, var_types, assignments
 
 
@@ -402,8 +419,9 @@ def _resolve_post_symbol(
     if not dotted:
         return None
     parts = dotted.split(".")
-    if parts[0] in var_types:
-        return ".".join([var_types[parts[0]], *parts[1:]])
+    for length in range(len(parts), 0, -1):  # longest known client first: `self.client`, then `self`
+        if (prefix := ".".join(parts[:length])) in var_types:
+            return ".".join([var_types[prefix], *parts[length:]])
     if parts[0] == "self" and len(parts) >= 2 and parts[1] == "client":
         if "openai.OpenAI" in var_types.values():
             return ".".join(["openai.OpenAI", *parts[2:]])
@@ -419,182 +437,237 @@ def _resolve_post_symbol(
     return dotted
 
 
+def _ctor_symbols(new_symbol: str | None) -> set[str]:
+    """`OpenAI(api_key=...)` -> {"openai.OpenAI.__init__"}."""
+    name = (new_symbol or "").split("(")[0].strip()
+    return {
+        f"{full}.__init__" for full in _CLIENT_CTORS.values() if full.rsplit(".", 1)[-1] == name
+    }
+
+
+def _same_symbol(symbol: str, other: str) -> bool:
+    return symbol.removesuffix(".__init__") == other.removesuffix(".__init__")
+
+
+def _expected_form(site: CallSiteEvidence, spec: ChangeSpec) -> Callable[[Occurrence], bool] | None:
+    """What the planned call site must look like after patching, from the rules that matched it."""
+    by_id = {r.rule_id: r for r in spec.deterministic_codemod_rule}
+    matched = [by_id[rule_id] for rule_id in site.rule_ids if rule_id in by_id]
+    kinds = {r.kind for r in matched}
+
+    def first(kind: RuleKind) -> CodemodRule:
+        return next(r for r in matched if r.kind == kind)
+
+    if RuleKind.GLOBAL_TO_CLIENT in kinds:
+        ctors = _ctor_symbols(first(RuleKind.GLOBAL_TO_CLIENT).new_symbol)
+        return (lambda occ: occ.kind == "call" and occ.symbol in ctors) if ctors else None
+    if RuleKind.RENAME_IMPORT in kinds:
+        new_symbol = first(RuleKind.RENAME_IMPORT).new_symbol
+        return (lambda occ: occ.kind == "ref" and occ.symbol == new_symbol) if new_symbol else None
+    if RuleKind.REPLACE_API_VERSION_PIN in kinds:
+        rule = first(RuleKind.REPLACE_API_VERSION_PIN)
+        if "=" in site.raw_symbol_text and site.symbol_path.lower() == rule.match_symbol.lower():
+            return lambda occ: (
+                occ.kind == "pin_dict" and occ.symbol.lower() == site.symbol_path.lower()
+            )
+        if site.symbol_path == rule.match_symbol:
+            return lambda occ: occ.kind == "pin_assign" and occ.symbol == site.symbol_path
+        return lambda occ: (
+            occ.kind == "call"
+            and _same_symbol(occ.symbol, site.symbol_path)
+            and bool(occ.data.get("has_stripe_version"))
+        )
+    attr_rules = [r for r in matched if r.kind == RuleKind.RENAME_ATTR_PATH and r.new_symbol]
+    new_symbol = attr_rules[0].new_symbol if attr_rules else site.symbol_path
+    if not new_symbol:
+        return None
+    if new_symbol.startswith("client."):
+        tail = new_symbol[len("client.") :]
+        return lambda occ: (
+            occ.kind == "call"
+            and occ.symbol.endswith(f".{tail}")
+            and occ.symbol.startswith(tuple(f"{c}." for c in _CLIENT_CTORS.values()))
+        )
+    return lambda occ: occ.kind == "call" and _same_symbol(occ.symbol, new_symbol)
+
+
+def _call_data(
+    node: ast.Call, symbol: str, assignments: dict[str, list[tuple[int, ast.expr]]]
+) -> dict[str, Any]:
+    """Everything the L3 checks need to know about one post-patch call."""
+    kw_names: list[str] = []
+    payload: dict[str, tuple[Any, bool]] = {}
+    has_unresolved = False
+    params_keys: list[str] | None = None
+    for kw in node.keywords:
+        if kw.arg is None:
+            dyn_map, dyn_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
+            kw_names.extend(dyn_map.keys())
+            payload.update(dyn_map)
+            has_unresolved = has_unresolved or not dyn_ok
+        else:
+            kw_names.append(kw.arg)
+            if kw.arg == "params" and isinstance(kw.value, ast.Dict):
+                p_map, p_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
+                params_keys = sorted(p_map.keys())
+                payload.update(p_map)
+                has_unresolved = has_unresolved or not p_ok
+            else:
+                payload[kw.arg] = _literal_or_placeholder(kw.value)
+    is_ctor = symbol.endswith(".__init__")
+    return {
+        "kind": "callable",
+        "symbol": symbol,
+        "kwarg_names": kw_names,
+        "positional_count": len(node.args),
+        "params_keys": params_keys,
+        "payload": payload,
+        "has_unresolved": has_unresolved,
+        "is_ctor": is_ctor,
+        "has_stripe_version": any(kw.arg == "stripe_version" for kw in node.keywords),
+        "is_pin_ctor": False,
+    }
+
+
+def _scan_occurrences(rel_file: str, tree: ast.Module, spec: ChangeSpec) -> list[Occurrence]:
+    """Every call, reference and pin in a patched file that a planned call site could map to."""
+    rules = spec.deterministic_codemod_rule
+    ref_symbols = {r.new_symbol for r in rules if r.kind == RuleKind.RENAME_IMPORT and r.new_symbol}
+    pin_symbols = {
+        r.match_symbol.lower() for r in rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN
+    }
+    aliases, var_types, assignments = _collect_module_assignments(tree)
+    found: list[Occurrence] = []
+
+    def add(node: ast.AST, kind: str, symbol: str, data: Any) -> None:
+        found.append(Occurrence(rel_file, node.lineno, node.col_offset, kind, symbol, data))  # type: ignore[attr-defined]
+
+    def ref_probe(symbol: str) -> dict[str, Any]:
+        return {
+            "kind": "attribute_exists",
+            "symbol": symbol,
+            "kwarg_names": [],
+            "positional_count": 0,
+            "params_keys": None,
+            "payload": {},
+            "has_unresolved": False,
+        }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for al in node.names:
+                if f"{node.module}.{al.name}" in ref_symbols:
+                    add(
+                        node,
+                        "ref",
+                        f"{node.module}.{al.name}",
+                        ref_probe(f"{node.module}.{al.name}"),
+                    )
+        elif isinstance(node, ast.Name | ast.Attribute):
+            dotted = _dotted(node)
+            if dotted:
+                head = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
+                resolved = ".".join([head, *dotted.split(".")[1:]])
+                if resolved in ref_symbols:
+                    add(node, "ref", resolved, ref_probe(resolved))
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                dotted = _dotted(target) if isinstance(target, ast.Attribute) else None
+                if not dotted:
+                    continue
+                head = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
+                resolved = ".".join([head, *dotted.split(".")[1:]])
+                if resolved.lower() in pin_symbols:
+                    value, is_lit = _literal_or_placeholder(node.value)
+                    pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": resolved}
+                    add(node, "pin_assign", resolved, pin)
+        elif isinstance(node, ast.Dict):
+            for key, value_node in zip(node.keys, node.values, strict=False):
+                is_pin_key = (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and key.value.lower() in pin_symbols
+                )
+                if is_pin_key:
+                    value, is_lit = _literal_or_placeholder(value_node)
+                    pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": key.value}
+                    add(key, "pin_dict", key.value, pin)
+        elif isinstance(node, ast.Call):
+            symbol = _resolve_post_symbol(node, aliases, var_types)
+            if symbol:
+                add(node, "call", symbol, _call_data(node, symbol, assignments))
+    return found
+
+
+def _line_map_for(plan: PatchPlan, rel_file: str, patched_text: str) -> LineMap | None:
+    patches = [p for p in plan.patches if p.file == rel_file and p.role != PatchRole.TEST_MOCK]
+    if len(patches) != 1:
+        return None
+    return build_line_map(patches[0].hunks, patched_text.splitlines())
+
+
 def _collect_patched_probes(
     patched_repo: Path,
     spec: ChangeSpec,
     plan: PatchPlan,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract target-venv probes and pin/attribute checks for patched call sites."""
-    patched_files = sorted(
-        {
-            p.file
-            for p in plan.patches
-            if p.role != PatchRole.TEST_MOCK and p.file.endswith(".py")
-        }
-    )
-    rules = spec.deterministic_codemod_rule
-    target_new_symbols = {
-        r.new_symbol for r in rules if r.new_symbol
-    }
-    vendor_prefix = f"{spec.vendor.value}."
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Match every planned call site to its post-patch call(s).
+
+    Returns (probes, pin_checks, missing). Every ID in `plan.call_ids` ends up in exactly one of
+    the three: probed, pin-checked, or in `missing` with the reason it could not be matched.
+    Calls that belong to no planned site (other SDK calls in the same file) are never checked.
+    """
+    evidence = {e.call_id: e for e in plan.call_site_evidence}
+    missing: dict[str, str] = {}
+    sites: list[PlannedSite] = []
+    for call_id in plan.call_ids:
+        site = evidence.get(call_id)
+        if site is None:
+            missing[call_id] = "No pre-patch evidence for this planned call site; cannot match it"
+        elif (accepts := _expected_form(site, spec)) is None:
+            missing[call_id] = f"No known post-patch form for rule(s) {site.rule_ids}"
+        else:
+            sites.append(
+                PlannedSite(
+                    call_id, site.span.file, site.span.start_line, site.span.end_line, accepts
+                )
+            )
+
+    occurrences: dict[str, list[Occurrence]] = {}
+    line_maps: dict[str, LineMap | None] = {}
+    for rel_file in sorted({s.file for s in sites}):
+        path = patched_repo / rel_file
+        try:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            occurrences[rel_file] = []
+            continue
+        occurrences[rel_file] = _scan_occurrences(rel_file, tree, spec)
+        line_maps[rel_file] = _line_map_for(plan, rel_file, text)
+
+    matched, unmatched = match_sites(sites, occurrences, line_maps)
+    missing.update(unmatched)
 
     probes: list[dict[str, Any]] = []
     pin_checks: list[dict[str, Any]] = []
-    used_call_ids: set[str] = set()
-    plan_call_ids = list(plan.call_ids)
-
-    def _next_call_id(fallback_prefix: str) -> str:
-        for cid in plan_call_ids:
-            if cid not in used_call_ids:
-                used_call_ids.add(cid)
-                return cid
-        return fallback_prefix
-
-    for rel_file in patched_files:
-        fpath = patched_repo / rel_file
-        if not fpath.is_file():
-            continue
-        try:
-            tree = ast.parse(fpath.read_text(encoding="utf-8"))
-        except SyntaxError:
-            continue
-        aliases, var_types, assignments = _collect_module_assignments(tree)
-
-        # Check imports updated via RENAME_IMPORT
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                for al in node.names:
-                    full_sym = f"{node.module}.{al.name}"
-                    if full_sym in target_new_symbols:
-                        cid = _next_call_id(f"import:{rel_file}:{node.lineno}")
-                        probes.append(
-                            {
-                                "call_id": cid,
-                                "kind": "attribute_exists",
-                                "symbol": full_sym,
-                                "kwarg_names": [],
-                                "positional_count": 0,
-                                "params_keys": None,
-                                "payload": {},
-                                "has_unresolved": False,
-                            }
-                        )
-            elif isinstance(node, ast.Assign):
-                for t in node.targets:
-                    if isinstance(t, ast.Attribute):
-                        sym_t = _dotted(t)
-                        if sym_t:
-                            head = aliases.get(sym_t.split(".")[0], sym_t.split(".")[0])
-                            resolved_t = ".".join([head, *sym_t.split(".")[1:]])
-                            if any(
-                                r.kind == RuleKind.REPLACE_API_VERSION_PIN
-                                and r.match_symbol == resolved_t
-                                for r in rules
-                            ):
-                                cid = _next_call_id(f"pin:{rel_file}:{node.lineno}")
-                                pin_val, is_lit = _literal_or_placeholder(node.value)
-                                pin_checks.append(
-                                    {
-                                        "call_id": cid,
-                                        "value": pin_val if is_lit else "",
-                                        "is_lit": is_lit,
-                                        "source": resolved_t,
-                                    }
-                                )
-            elif isinstance(node, ast.Dict):
-                for k_node, v_node in zip(node.keys, node.values, strict=False):
-                    if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str) and any(
-                        r.kind == RuleKind.REPLACE_API_VERSION_PIN
-                        and r.match_symbol.lower() == k_node.value.lower()
-                        for r in rules
-                    ):
-                        cid = _next_call_id(f"pin:{rel_file}:{k_node.lineno}")
-                        pin_val, is_lit = _literal_or_placeholder(v_node)
-                        pin_checks.append(
-                            {
-                                "call_id": cid,
-                                "value": pin_val if is_lit else "",
-                                "is_lit": is_lit,
-                                "source": k_node.value,
-                            }
-                        )
-
-        # Check calls in patched files
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            sym = _resolve_post_symbol(node, aliases, var_types)
-            if not sym:
-                continue
-            matches_spec = (
-                sym.startswith(vendor_prefix)
-                or any(
-                    ns.startswith("client.") and sym.endswith(ns[len("client.") :])
-                    for ns in target_new_symbols
+    for call_id, occs in matched.items():
+        for index, occ in enumerate(occs):
+            if occ.kind in ("pin_assign", "pin_dict"):
+                pin_checks.append({"call_id": call_id, **occ.data})
+            else:
+                is_pin_ctor = bool(occ.data.get("is_ctor") and occ.data.get("has_stripe_version"))
+                probes.append(
+                    {
+                        **occ.data,
+                        "call_id": f"{call_id}#{index}",
+                        "planned_id": call_id,
+                        "is_pin_ctor": is_pin_ctor,
+                        "file": occ.file,
+                        "line": occ.line,
+                    }
                 )
-            )
-            if not matches_spec:
-                continue
-            # Ignore ctor calls unless REPLACE_API_VERSION_PIN / stripe_version is checked
-            if sym.endswith(".__init__"):
-                has_ver_kw = any(kw.arg == "stripe_version" for kw in node.keywords)
-                if has_ver_kw and any(r.kind == RuleKind.REPLACE_API_VERSION_PIN for r in rules):
-                    cid = _next_call_id(f"pin_ctor:{rel_file}:{node.lineno}")
-                    kw_names = [kw.arg for kw in node.keywords if kw.arg]
-                    probes.append(
-                        {
-                            "call_id": cid,
-                            "kind": "callable",
-                            "symbol": sym,
-                            "kwarg_names": kw_names,
-                            "positional_count": len(node.args),
-                            "params_keys": None,
-                            "payload": {},
-                            "has_unresolved": False,
-                            "is_pin_ctor": True,
-                        }
-                    )
-                continue
-
-            kw_names: list[str] = []
-            payload: dict[str, tuple[Any, bool]] = {}
-            has_unresolved = False
-            params_keys: list[str] | None = None
-
-            for kw in node.keywords:
-                if kw.arg is None:
-                    dyn_map, dyn_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
-                    kw_names.extend(dyn_map.keys())
-                    payload.update(dyn_map)
-                    if not dyn_ok:
-                        has_unresolved = True
-                else:
-                    kw_names.append(kw.arg)
-                    if kw.arg == "params" and isinstance(kw.value, ast.Dict):
-                        p_map, p_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
-                        params_keys = sorted(p_map.keys())
-                        payload.update(p_map)
-                        if not p_ok:
-                            has_unresolved = True
-                    else:
-                        payload[kw.arg] = _literal_or_placeholder(kw.value)
-
-            cid = _next_call_id(f"call:{rel_file}:{node.lineno}:{node.col_offset}")
-            probes.append(
-                {
-                    "call_id": cid,
-                    "kind": "callable",
-                    "symbol": sym,
-                    "kwarg_names": kw_names,
-                    "positional_count": len(node.args),
-                    "params_keys": params_keys,
-                    "payload": payload,
-                    "has_unresolved": has_unresolved,
-                    "is_pin_ctor": False,
-                }
-            )
-
-    return probes, pin_checks
+    return probes, pin_checks, missing
 
 
 def _validate_payload_against_schema(
@@ -763,7 +836,7 @@ def run_l3(
       3. Recorded HTTP payload validation (if captured)
       4. Optional live sandbox runner (off by default)
     """
-    probes, pin_checks = _collect_patched_probes(patched_repo, spec, plan)
+    probes, pin_checks, missing = _collect_patched_probes(patched_repo, spec, plan)
     checks: list[ContractCheck] = []
     uncovered: list[str] = []
     warnings: list[str] = []
@@ -825,9 +898,9 @@ def run_l3(
     checks.extend(rec_checks)
 
     for probe in probes:
-        cid = probe["call_id"]
+        key, cid = probe["call_id"], probe["planned_id"]
         if probe["kind"] == "attribute_exists":
-            row = probe_results_by_id.get(cid)
+            row = probe_results_by_id.get(key)
             ok = bool(row and row["sig_ok"])
             detail = row["sig_detail"] if row else f"Missing probe result for {cid}"
             checks.append(ContractCheck(call_id=cid, method="sdk_signature", ok=ok, detail=detail))
@@ -835,7 +908,7 @@ def run_l3(
                 uncovered.append(cid)
             continue
 
-        row = probe_results_by_id.get(cid)
+        row = probe_results_by_id.get(key)
         if row is None:
             checks.append(
                 ContractCheck(
@@ -865,7 +938,7 @@ def run_l3(
             )
 
         schema_check: ContractCheck | None = None
-        if not probe.get("is_pin_ctor"):
+        if not probe.get("is_pin_ctor") and not probe.get("is_ctor"):
             schema_check = _validate_payload_against_schema(cid, probe["payload"], spec)
             if schema_check is not None:
                 checks.append(schema_check)
@@ -899,16 +972,14 @@ def run_l3(
             if not lc.ok and lc.call_id not in uncovered:
                 uncovered.append(lc.call_id)
 
-    # Check if any planned call ID was never extracted post-patch cleanly
-    covered_or_accounted = {p["call_id"] for p in probes} | {p["call_id"] for p in pin_checks}
-    for planned_cid in plan.call_ids:
-        if (
-            planned_cid not in covered_or_accounted
-            and planned_cid not in uncovered
-            and len(covered_or_accounted) == 0
-        ):
-            uncovered.append(planned_cid)
-            warnings.append(f"Call site {planned_cid} produced no post-patch L3 probe.")
+    # Every planned call site must have been matched to a real post-patch call. One that was not
+    # is a call the patch lost or changed into something L3 cannot see: fail closed.
+    for planned_cid, reason in missing.items():
+        checks.append(
+            ContractCheck(call_id=planned_cid, method="sdk_signature", ok=False, detail=reason)
+        )
+        uncovered.append(planned_cid)
+        warnings.append(f"Call site {planned_cid} produced no post-patch L3 probe: {reason}")
 
     # Fail closed if no L3 checks exist at all
     if not checks:
