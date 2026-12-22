@@ -215,3 +215,39 @@ def test_api_key_site_left_unmigrated_fails(tmp_path: Path, openai_py: Path) -> 
         e.call_id for e in plan.call_site_evidence if e.symbol_path == "openai.api_key"
     )
     assert api_key_id in result.uncovered_call_ids
+
+
+# ---------- Task 2: unrelated calls must not block or use up a planned ID ----------
+def test_unrelated_stripe_call_in_same_file_does_not_block(tmp_path: Path, stripe_py: Path) -> None:
+    source = (
+        "import stripe\n\n\n"
+        'def customer():\n    return stripe.Customer.create(email="a@example.com")\n\n\n'
+        'def invoice():\n    return stripe.Invoice.create(customer="c", billing="send_invoice")\n'
+    )
+    repo, plan = migrated_repo(tmp_path, INVOICE, {"billing.py": source})
+    assert len(plan.call_ids) == 1
+    result = run_l3(spec=load_spec(INVOICE), plan=plan, patched_repo=repo, target_python=stripe_py)
+    assert result.ok, [c for c in result.checks if not c.ok]
+    assert result.uncovered_call_ids == []
+    assert {c.call_id for c in result.checks} == set(plan.call_ids)
+    assert all("Customer" not in c.detail for c in result.checks)
+
+
+def test_unrelated_call_before_the_planned_one_does_not_take_its_id(
+    tmp_path: Path, stripe_py: Path
+) -> None:
+    source = (
+        "import stripe\n\n\n"
+        'def customer():\n    return stripe.Customer.create(email="a@example.com")\n\n\n'
+        'def invoice():\n    return stripe.Invoice.create(customer="c", billing="send_invoice")\n'
+    )
+    repo, plan = migrated_repo(tmp_path, INVOICE, {"billing.py": source})
+    edit(
+        repo,
+        "billing.py",
+        'customer="c", collection_method="send_invoice"',
+        'customer="c", tax_percent=8, collection_method="send_invoice"',
+    )
+    result = run_l3(spec=load_spec(INVOICE), plan=plan, patched_repo=repo, target_python=stripe_py)
+    assert not result.ok
+    assert result.uncovered_call_ids == plan.call_ids
