@@ -8,6 +8,7 @@ the match is unclear the site is reported as unmatched, never guessed.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ class Occurrence:
     kind: str  # "call" | "ref" | "pin_assign" | "pin_dict"
     symbol: str
     data: Any  # the probe / pin dict built by the scanner
+    node: ast.AST | None = None
 
 
 @dataclass(frozen=True)

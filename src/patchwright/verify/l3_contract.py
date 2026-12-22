@@ -15,6 +15,7 @@ from typing import Any
 import jsonschema
 from pydantic import Field
 
+from patchwright.patch.sync import _is_test_file
 from patchwright.recorder_plugin.patchwright_recorder import read_recorded_requests
 from patchwright.schemas import (
     CallSiteEvidence,
@@ -32,7 +33,9 @@ from patchwright.schemas import (
     VerificationReport,
 )
 from patchwright.verify import docker_sandbox
+from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_scopes import FileScopes
 from patchwright.verify.l3_sites import (
     LineMap,
@@ -482,19 +485,21 @@ def _call_data(
     }
 
 
-def _scan_occurrences(rel_file: str, tree: ast.Module, spec: ChangeSpec) -> list[Occurrence]:
+def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> list[Occurrence]:
     """Every call, reference and pin in a patched file that a planned call site could map to."""
     rules = spec.deterministic_codemod_rule
     ref_symbols = {r.new_symbol for r in rules if r.kind == RuleKind.RENAME_IMPORT and r.new_symbol}
     pin_symbols = {
         r.match_symbol.lower() for r in rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN
     }
-    scopes = FileScopes(tree, frozenset(_CLIENT_CTORS))
+    tree = scopes.tree
     assignments = _collect_assignments(tree)
     found: list[Occurrence] = []
 
     def add(node: ast.AST, kind: str, symbol: str, data: Any) -> None:
-        found.append(Occurrence(rel_file, node.lineno, node.col_offset, kind, symbol, data))  # type: ignore[attr-defined]
+        found.append(
+            Occurrence(rel_file, node.lineno, node.col_offset, kind, symbol, data, node)  # type: ignore[attr-defined]
+        )
 
     def ref_probe(symbol: str) -> dict[str, Any]:
         return {
@@ -557,10 +562,11 @@ def _collect_patched_probes(
     patched_repo: Path,
     spec: ChangeSpec,
     plan: PatchPlan,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    files: dict[str, FileScopes],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str], dict[str, list[Occurrence]]]:
     """Match every planned call site to its post-patch call(s).
 
-    Returns (probes, pin_checks, missing). Every ID in `plan.call_ids` ends up in exactly one of
+    Returns (probes, pin_checks, missing, matched). Every ID in `plan.call_ids` ends up in exactly one of
     the three: probed, pin-checked, or in `missing` with the reason it could not be matched.
     Calls that belong to no planned site (other SDK calls in the same file) are never checked.
     """
@@ -583,14 +589,13 @@ def _collect_patched_probes(
     occurrences: dict[str, list[Occurrence]] = {}
     line_maps: dict[str, LineMap | None] = {}
     for rel_file in sorted({s.file for s in sites}):
-        path = patched_repo / rel_file
         try:
-            text = path.read_text(encoding="utf-8")
-            tree = ast.parse(text)
+            text = (patched_repo / rel_file).read_text(encoding="utf-8")
+            scopes = files.get(rel_file) or FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
         except (OSError, SyntaxError, UnicodeDecodeError):
             occurrences[rel_file] = []
             continue
-        occurrences[rel_file] = _scan_occurrences(rel_file, tree, spec)
+        occurrences[rel_file] = _scan_occurrences(rel_file, scopes, spec)
         line_maps[rel_file] = _line_map_for(plan, rel_file, text)
 
     matched, unmatched = match_sites(sites, occurrences, line_maps)
@@ -614,7 +619,43 @@ def _collect_patched_probes(
                         "line": occ.line,
                     }
                 )
-    return probes, pin_checks, missing
+    return probes, pin_checks, missing, matched
+
+
+def _load_source_files(repo: Path) -> dict[str, FileScopes]:
+    """Every parseable non-test Python file of the patched repo."""
+    files: dict[str, FileScopes] = {}
+    for rel in python_files(repo):
+        if _is_test_file(rel) or Path(rel).name == "conftest.py":
+            continue
+        tree = parse(repo / rel)
+        if tree is not None:
+            files[rel] = FileScopes(tree, frozenset(_CLIENT_CTORS))
+    return files
+
+
+def _response_checks(
+    spec: ChangeSpec, matched: dict[str, list[Occurrence]], files: dict[str, FileScopes]
+) -> list[ContractCheck]:
+    """Failed checks for migrated calls whose response may still be used the old way."""
+    if not any(r.kind == RuleKind.RESPONSE_ATTR_ACCESS for r in spec.deterministic_codemod_rule):
+        return []
+    sources: dict[str, list[ast.Call]] = {}
+    for call_id, occs in matched.items():
+        for occ in occs:
+            is_api_call = occ.kind == "call" and not occ.data["is_ctor"] and occ.file in files
+            if is_api_call and isinstance(occ.node, ast.Call):
+                sources.setdefault(call_id, []).append(occ.node)
+    if not sources:
+        return []
+    tracker = ResponseTracker(files, spec.sdk_package)
+    if not tracker.problems([node for nodes in sources.values() for node in nodes]):
+        return []
+    return [
+        ContractCheck(call_id=call_id, method="sdk_signature", ok=False, detail=problem)
+        for call_id, nodes in sources.items()
+        for problem in tracker.problems(nodes)
+    ]
 
 
 def _validate_payload_against_schema(
@@ -823,9 +864,10 @@ def run_l3(
       3. Recorded HTTP payload validation (if captured)
       4. Optional live sandbox runner (off by default)
     """
-    probes, pin_checks, missing = _collect_patched_probes(patched_repo, spec, plan)
-    checks: list[ContractCheck] = []
-    uncovered: list[str] = []
+    files = _load_source_files(patched_repo)
+    probes, pin_checks, missing, matched = _collect_patched_probes(patched_repo, spec, plan, files)
+    checks: list[ContractCheck] = _response_checks(spec, matched, files)
+    uncovered: list[str] = [c.call_id for c in checks]
     warnings: list[str] = []
 
     # Validate API version pins deterministically
