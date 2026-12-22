@@ -33,6 +33,7 @@ from patchwright.schemas import (
 )
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_scopes import FileScopes
 from patchwright.verify.l3_sites import (
     LineMap,
     Occurrence,
@@ -297,16 +298,6 @@ if __name__ == "__main__":
 '''
 
 
-def _dotted(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _dotted(node.value)
-        if parent:
-            return f"{parent}.{node.attr}"
-    return None
-
-
 def _literal_or_placeholder(expr: ast.AST) -> tuple[Any, bool]:
     """Return (python_value, is_literal)."""
     try:
@@ -379,62 +370,24 @@ def _extract_dict_kv(
     return {}, False
 
 
-def _collect_module_assignments(tree: ast.Module) -> tuple[dict[str, str], dict[str, str], dict[str, list[tuple[int, ast.expr]]]]:
-    aliases: dict[str, str] = {}
-    var_types: dict[str, str] = {}
+def _collect_assignments(tree: ast.Module) -> dict[str, list[tuple[int, ast.expr]]]:
     assignments: dict[str, list[tuple[int, ast.expr]]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for al in node.names:
-                asname = al.asname or al.name.split(".")[0]
-                aliases[asname] = al.name if al.asname else al.name.split(".")[0]
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for al in node.names:
-                if al.name != "*":
-                    asname = al.asname or al.name
-                    aliases[asname] = f"{node.module}.{al.name}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     assignments.setdefault(target.id, []).append((node.lineno, node.value))
-                    if isinstance(node.value, ast.Call):
-                        callee = _dotted(node.value.func)
-                        resolved = aliases.get(callee, callee) if callee else None
-                        if resolved in _CLIENT_CTORS:
-                            var_types[target.id] = _CLIENT_CTORS[resolved]
-                elif isinstance(target, ast.Attribute) and isinstance(node.value, ast.Call):
-                    # self.client = OpenAI(...)
-                    callee = _dotted(node.value.func)
-                    resolved = aliases.get(callee, callee) if callee else None
-                    if resolved in _CLIENT_CTORS and (owner := _dotted(target)):
-                        var_types[owner] = _CLIENT_CTORS[resolved]
-    return aliases, var_types, assignments
+    return assignments
 
 
-def _resolve_post_symbol(
-    node: ast.Call, aliases: dict[str, str], var_types: dict[str, str]
-) -> str | None:
-    dotted = _dotted(node.func)
-    if not dotted:
+def _resolve_post_symbol(node: ast.Call, scopes: FileScopes) -> str | None:
+    """The SDK symbol a call provably reaches in its own scope; None if that is not certain."""
+    resolved = scopes.resolve(node.func)
+    if resolved is None:
         return None
-    parts = dotted.split(".")
-    for length in range(len(parts), 0, -1):  # longest known client first: `self.client`, then `self`
-        if (prefix := ".".join(parts[:length])) in var_types:
-            return ".".join([var_types[prefix], *parts[length:]])
-    if parts[0] == "self" and len(parts) >= 2 and parts[1] == "client":
-        if "openai.OpenAI" in var_types.values():
-            return ".".join(["openai.OpenAI", *parts[2:]])
-        if "openai.AsyncOpenAI" in var_types.values():
-            return ".".join(["openai.AsyncOpenAI", *parts[2:]])
-        if "stripe.StripeClient" in var_types.values():
-            return ".".join(["stripe.StripeClient", *parts[2:]])
-    if parts[0] in aliases:
-        head = aliases[parts[0]]
-        if head in _CLIENT_CTORS and len(parts) == 1:
-            return f"{head}.__init__"
-        return ".".join([head, *parts[1:]])
-    return dotted
+    if resolved.dotted in _CLIENT_CTORS:
+        return None if resolved.is_instance else f"{resolved.dotted}.__init__"
+    return resolved.dotted
 
 
 def _ctor_symbols(new_symbol: str | None) -> set[str]:
@@ -536,7 +489,8 @@ def _scan_occurrences(rel_file: str, tree: ast.Module, spec: ChangeSpec) -> list
     pin_symbols = {
         r.match_symbol.lower() for r in rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN
     }
-    aliases, var_types, assignments = _collect_module_assignments(tree)
+    scopes = FileScopes(tree, frozenset(_CLIENT_CTORS))
+    assignments = _collect_assignments(tree)
     found: list[Occurrence] = []
 
     def add(node: ast.AST, kind: str, symbol: str, data: Any) -> None:
@@ -564,23 +518,16 @@ def _scan_occurrences(rel_file: str, tree: ast.Module, spec: ChangeSpec) -> list
                         ref_probe(f"{node.module}.{al.name}"),
                     )
         elif isinstance(node, ast.Name | ast.Attribute):
-            dotted = _dotted(node)
-            if dotted:
-                head = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
-                resolved = ".".join([head, *dotted.split(".")[1:]])
-                if resolved in ref_symbols:
-                    add(node, "ref", resolved, ref_probe(resolved))
+            ref = scopes.resolve(node)
+            if ref and ref.dotted in ref_symbols:
+                add(node, "ref", ref.dotted, ref_probe(ref.dotted))
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                dotted = _dotted(target) if isinstance(target, ast.Attribute) else None
-                if not dotted:
-                    continue
-                head = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
-                resolved = ".".join([head, *dotted.split(".")[1:]])
-                if resolved.lower() in pin_symbols:
+                ref = scopes.resolve(target) if isinstance(target, ast.Attribute) else None
+                if ref and ref.dotted.lower() in pin_symbols:
                     value, is_lit = _literal_or_placeholder(node.value)
-                    pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": resolved}
-                    add(node, "pin_assign", resolved, pin)
+                    pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": ref.dotted}
+                    add(node, "pin_assign", ref.dotted, pin)
         elif isinstance(node, ast.Dict):
             for key, value_node in zip(node.keys, node.values, strict=False):
                 is_pin_key = (
@@ -593,7 +540,7 @@ def _scan_occurrences(rel_file: str, tree: ast.Module, spec: ChangeSpec) -> list
                     pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": key.value}
                     add(key, "pin_dict", key.value, pin)
         elif isinstance(node, ast.Call):
-            symbol = _resolve_post_symbol(node, aliases, var_types)
+            symbol = _resolve_post_symbol(node, scopes)
             if symbol:
                 add(node, "call", symbol, _call_data(node, symbol, assignments))
     return found
