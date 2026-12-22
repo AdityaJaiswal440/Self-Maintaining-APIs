@@ -6,7 +6,7 @@
 > Built in response to Y Combinator's Fall 2026 Request for Startups (#13): [**"Self-Maintaining APIs"**](https://www.ycombinator.com/rfs#self-maintaining-apis) by Harsha Gaddipati.
 > Full technical specification: [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md)
 
-![status](https://img.shields.io/badge/status-v0.1.0--alpha%20(spec%20%2B%20scaffold)-amber)
+![status](https://img.shields.io/badge/status-v0.1.0--alpha%20(CLI%20%2B%20L1%2FL2%2FL3)-amber)
 ![python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![stack](https://img.shields.io/badge/engine-libcst%20%2B%20tree--sitter%20%2B%20Pydantic%20v2-009688)
 
@@ -99,10 +99,22 @@ Evaluation is split between a **20-case Dev/Regression Suite (`S01â€“S10`, `O01â
 ## Honest Scope & Current Repository Status
 
 ### Current Status (`v0.1.0-alpha.1`)
-This repository currently contains:
-- The complete [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) system specification (post-audit remediation of P0/P1 findings).
-- An initial Python FastAPI/Pydantic project scaffold (`backend/`, `frontend/`, `tests/`) with passing smoke tests (`pytest`).
-- **Not yet implemented:** the `src/patchwright/` CLI package, `pyproject.toml`/`uv.lock`, `libcst` codemods, dual-venv L1/L2/L3 verification runners, `Dockerfile` / `docker/sandbox.Dockerfile`, and container packages (`ghcr.io`). Migration from the initial `backend/` scaffold to `src/patchwright/` starts in Week 1 of [Section 12](./ARCHITECTURE.md#section-12-4-week-solo-execution-roadmap--founder-hiring-proof-bar).
+Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
+- The `patchwright` CLI (`src/patchwright/`): `run`, `scan`, `apply`, `registry`, `bench`, with signed ChangeSpec loading, version scoping, call-site discovery, the blast-radius gate, and Tier-A (`libcst`) deterministic patches. The compiled Stripe/OpenAI registry is in `registry/`.
+- **Verification, all three layers** (`patchwright run --dry-run --full-verify`):
+  - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan.
+  - **L2** behavioral: pytest in a hardened `--network none` Docker sandbox (base vs patched) with `StaleMockDiagnosis`, and a repair retry for stale mocks.
+  - **L3** contract: every planned call site must be matched to a real patched call and checked (SDK signature, `Unpack[TypedDict]`, OpenAPI request schema). A missed or unmatched site fails closed to a Guided Issue. Recorded HTTP from the sandbox is extra evidence and only counts for a call it can be linked to.
+  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now.
+- The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
+
+Not built yet:
+- **Live GitHub PR delivery** (Phase 5): runs only write local artifacts (`--dry-run` is required).
+- **Tier-B LLM patching** and the LLM repair loop. Only deterministic patches exist.
+- **The evals runner** (`.patchwright/evals.yaml`): the eval hook is reported as `UNVERIFIED` for model swaps.
+- **Live Stripe/OpenAI sandbox checks** in L3.
+- **`patchwright verify --run <id>`**: a run folder does not yet save enough to re-run verification, so this command is a stub.
+- Container packaging (`ghcr.io`) and the composite GitHub Action.
 
 ### Explicit v1 Limitations
 - **Python only** in v1 (TypeScript/Node via `tree-sitter` is reserved for v2 behind `LanguageAdapter`).
@@ -111,17 +123,24 @@ This repository currently contains:
 
 ---
 
-## Current Quickstart (v0.1.0-alpha.1 Scaffold)
+## Quickstart
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
+uv sync
+uv run pytest -q                       # Docker tests are skipped if Docker is not running
 
-pytest
-uvicorn backend.app:app --reload
+# Build the L2/L3 sandbox image once (needs Docker):
+docker build -t patchwright-sandbox:1 \
+  -f src/patchwright/verify/sandbox.Dockerfile src/patchwright/verify
+
+# Try it on a fixture repo (it must be a git repo with a clean tree):
+uv run patchwright scan --repo path/to/repo
+uv run patchwright run --repo path/to/repo --specs stripe-invoice-billing-rename \
+  --dry-run --full-verify
 ```
+
+The run folder (`runs/<run-id>/`) gets `verification_report.json`, plus `pr_body.md` when
+verification passes or `issue_body.md` (a Guided Issue) when it does not.
 
 ---
 
