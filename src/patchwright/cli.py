@@ -22,7 +22,14 @@ from patchwright.orchestrator import PatchwrightError, RunOrchestrator, ensure_c
 from patchwright.patch import apply_proactive_test_sync, build_tier_a_patch_plan
 from patchwright.registry.compiler import build_registry, draft_rule
 from patchwright.registry.loader import load_specs_from_registry
-from patchwright.schemas import BlastClass, MigrationResult, PipelineState, Severity
+from patchwright.schemas import (
+    BlastClass,
+    ChangeSpec,
+    EvalHookResult,
+    MigrationResult,
+    PipelineState,
+    Severity,
+)
 from patchwright.scoping.evaluator import (
     ApplicabilityStatus,
     build_repo_snapshot,
@@ -352,6 +359,7 @@ def run(
             l1_types=l1_res.types,
             l2=l2_res,
             l3=l3_res,
+            nondeterminism_eval=eval_hook_for(spec),
         )
         orch.write_artifact("verification_report.json", report.model_dump(mode="json"))
 
@@ -405,6 +413,17 @@ def run(
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
         typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
+
+
+def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
+    """Eval hook result for the final gate. The evals runner is not built, so a migration with
+    nondeterministic behaviour (a model swap) stays UNVERIFIED and can only become a draft PR."""
+    if spec.nondeterministic_behavior:
+        return EvalHookResult(
+            status="UNVERIFIED",
+            notes="Behaviour can change at runtime; no evals runner has verified it.",
+        )
+    return EvalHookResult(status="NOT_APPLICABLE")
 
 
 def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
