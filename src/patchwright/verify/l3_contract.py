@@ -733,10 +733,48 @@ def _validate_payload_against_schema(
         )
 
 
+def _body_keys(probe: dict[str, Any]) -> set[str] | None:
+    """Request-body keys a probed call sends, or None if they cannot be known exactly."""
+    if probe["kind"] != "callable" or probe.get("is_ctor") or probe["has_unresolved"]:
+        return None
+    if probe["params_keys"] is not None:
+        return set(probe["params_keys"])
+    return {k for k in probe["kwarg_names"] if k not in _SDK_TRANSPORT_KWARGS}
+
+
+def _linked_call_id(body: dict[str, Any], probes: list[dict[str, Any]]) -> str | None:
+    """The one planned call that this recorded body can only have come from, if there is one.
+
+    Same top-level keys, and the same value wherever the call passes a literal. Two calls that
+    could both have sent it make the link ambiguous, so it is not made.
+    """
+    owners = set()
+    for probe in probes:
+        keys = _body_keys(probe)
+        if keys is None or keys != set(body):
+            continue
+        literals = {k: v for k, (v, is_lit) in probe["payload"].items() if is_lit and k in keys}
+        if all(str(body[k]) == str(v) for k, v in literals.items()):
+            owners.add(probe["planned_id"])
+    return owners.pop() if len(owners) == 1 else None
+
+
+def _recording_decides_coverage(rec_checks: list[ContractCheck], call_id: str) -> bool | None:
+    """True/False if recordings linked to this call passed/failed; None if none are linked."""
+    linked = [c for c in rec_checks if c.call_id == call_id]
+    return all(c.ok for c in linked) if linked else None
+
+
 def _validate_recorded_requests(
     recorded: list[dict[str, Any]],
     spec: ChangeSpec,
+    probes: list[dict[str, Any]] | None = None,
 ) -> list[ContractCheck]:
+    """Validate recordings. One is attributed to a planned call only if it links to it uniquely.
+
+    A recording that cannot be linked is kept as extra evidence under `recorded_http:<n>`; it
+    never covers a call. Every failed recording is a failed check, linked or not.
+    """
     delta = spec.contract_schema_delta
     if not recorded or delta is None:
         return []
@@ -750,6 +788,8 @@ def _validate_recorded_requests(
             continue
         body = entry.get("body")
         cid = f"recorded_http:{idx}"
+        if isinstance(body, dict):
+            cid = _linked_call_id(body, probes or []) or cid
         if not isinstance(body, dict):
             checks.append(
                 ContractCheck(
@@ -894,7 +934,7 @@ def run_l3(
             probe_results_by_id[row["call_id"]] = row
 
     recorded = list(recorded_requests or [])
-    rec_checks = _validate_recorded_requests(recorded, spec)
+    rec_checks = _validate_recorded_requests(recorded, spec, probes)
     checks.extend(rec_checks)
 
     for probe in probes:
@@ -947,17 +987,19 @@ def run_l3(
         # - Every check that ran for cid must pass.
         # - If **kwargs (has_var_kw) is present, VAR_KEYWORD bind alone never counts:
         #   require typed_dict_params==True or openapi_request==True or recorded_http==True.
+        recording_ok = _recording_decides_coverage(rec_checks, cid)
         call_failed = (
             not sig_ok
             or (td_ok is False)
             or (schema_check is not None and not schema_check.ok)
             or probe["has_unresolved"]
+            or recording_ok is False
         )
         if row["has_var_kw"]:
             non_trivial_ok = (
                 (td_ok is True)
                 or (schema_check is not None and schema_check.ok)
-                or any(rc.ok for rc in rec_checks)
+                or recording_ok is True
             )
         else:
             non_trivial_ok = sig_ok or (td_ok is True) or (schema_check is not None and schema_check.ok)
