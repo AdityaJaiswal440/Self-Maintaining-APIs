@@ -127,12 +127,12 @@ def test_drift_that_fits_two_places_is_unclear(tmp_path: Path, stripe_py: Path) 
     assert not result.ok
 
 
-def test_blank_lines_moved_by_a_formatter_do_not_lose_the_position(
+def test_blank_lines_moved_by_a_formatter_fail_closed(
     tmp_path: Path,
     stripe_py: Path,  # noqa: F811
 ) -> None:
     body = f"def m():\n    x = 1\n    return {OLD.format('a')}\n"
-    assert check(tmp_path, stripe_py, body, ("    x = 1\n", "\n    x = 1\n\n")).ok
+    assert not check(tmp_path, stripe_py, body, ("    x = 1\n", "\n    x = 1\n\n")).ok
 
 
 def test_positions_are_right_when_the_diff_has_several_hunks(
@@ -142,7 +142,7 @@ def test_positions_are_right_when_the_diff_has_several_hunks(
     filler = "".join(f"X{i} = {i}\n" for i in range(12))
     body = f"def one():\n    return {OLD.format('a')}\n\n\n{filler}\n\ndef two():\n    return {OLD.format('b')}\n"
     bad = ('customer="b", collection', 'customer="b", bogus=1, collection')
-    result = check(tmp_path, stripe_py, body, ("import stripe\n", "# moved\nimport stripe\n"), bad)
+    result = check(tmp_path, stripe_py, body, bad)
     failing = [c for c in result.checks if not c.ok]
     assert result.uncovered_call_ids == [failing[0].call_id]
     assert any(c.ok and c.call_id != failing[0].call_id for c in result.checks)

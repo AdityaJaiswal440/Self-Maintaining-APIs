@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from patchwright.delivery import apply_patch_plan
 from patchwright.discovery import PythonAdapter
 from patchwright.patch import build_tier_a_patch_plan
 from patchwright.recorder_plugin.patchwright_recorder import read_recorded_requests
@@ -111,10 +112,9 @@ def test_l3_stripe_client_v1_params_dict_validation(tmp_path: Path) -> None:
     )
     disc = PythonAdapter().discover(repo, [cli_spec])
     plan = build_tier_a_patch_plan(repo_root=repo, spec=cli_spec, discovery=disc)
-    (repo / "customers.py").write_text(
-        'import os\nfrom stripe import StripeClient\n\nclient = StripeClient(api_key=os.environ["KEY"])\nclient.v1.customers.create(params={"email": "ada@example.com", "name": "Ada"})\n',
-        encoding="utf-8",
-    )
+    apply_patch_plan(repo, plan)
+    migrated = (repo / "customers.py").read_text(encoding="utf-8")
+    assert 'create(params={"email": "ada@example.com", "name": "Ada"})' in migrated
     l3 = run_l3(spec=cli_spec, plan=plan, patched_repo=repo, target_python=stripe_py)
     assert l3.ok, l3.checks
     assert any(c.ok and c.method == "typed_dict_params" for c in l3.checks)

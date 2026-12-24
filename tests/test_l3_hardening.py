@@ -125,13 +125,14 @@ def test_checks_are_attached_to_the_matching_call_not_the_next_plan_id(
     assert second_id not in result.uncovered_call_ids
 
 
-def test_matching_survives_lines_moving_after_patching(tmp_path: Path, stripe_py: Path) -> None:
+def test_lines_moved_after_patching_fail_closed(tmp_path: Path, stripe_py: Path) -> None:
     source = 'import stripe\n\n\ndef make():\n    return stripe.Invoice.create(customer="c", billing="send_invoice")\n'
     repo, plan = migrated_repo(tmp_path, INVOICE, {"billing.py": source})
     text = (repo / "billing.py").read_text(encoding="utf-8")
     (repo / "billing.py").write_text("# one\n# two\n# three\n" + text, encoding="utf-8")
     result = run_l3(spec=load_spec(INVOICE), plan=plan, patched_repo=repo, target_python=stripe_py)
-    assert result.ok, result.checks
+    assert not result.ok
+    assert result.uncovered_call_ids == plan.call_ids
     assert_accounted(plan, result)
 
 

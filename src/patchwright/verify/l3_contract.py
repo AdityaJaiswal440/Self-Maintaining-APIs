@@ -641,7 +641,6 @@ def _collect_patched_probes(
             before = FileScopes(ast.parse(line_map.original_text()), frozenset(_CLIENT_CTORS))
         except (OSError, SyntaxError, UnicodeDecodeError):
             continue
-        ast.increment_lineno(before.tree, -line_map.shift)
         if not all(_starts_and_ends_code(s, before.tree) for s in sites if s.file == rel_file):
             continue
         line_maps[rel_file] = line_map

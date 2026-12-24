@@ -82,18 +82,13 @@ class LineMap:
     """How the lines of the original file moved, read from the plan's diff."""
 
     hunks: list[_Hunk]
-    shift: int  # lines added above every hunk after the plan was applied
-    lines: list[str]  # the patched file, with the blank lines exactly where the plan put them
-    numbers: list[int]  # for each of `lines`, its real line number in the patched file
+    lines: list[str]  # the patched file
 
     def window(self, start: int, end: int) -> tuple[int, int]:
         """Patched-file line range that the original lines `start..end` ended up in."""
         low_start, high_start = self._lookup(start)
         low_end, high_end = self._lookup(end)
-        return self._real(min(low_start, low_end)), self._real(max(high_start, high_end))
-
-    def _real(self, line: int) -> int:
-        return self.numbers[line - 1] if 1 <= line <= len(self.numbers) else line
+        return min(low_start, low_end), max(high_start, high_end)
 
     def _lookup(self, line: int) -> tuple[int, int]:
         offset = 0
@@ -107,73 +102,34 @@ class LineMap:
                 added = len(markers) if not changed else markers.count("+")
                 if old <= line < old + removed:
                     if not changed:
-                        return (new + line - old + self.shift,) * 2
-                    return new + self.shift, new + max(added - 1, 0) + self.shift
+                        return (new + line - old,) * 2
+                    return new, new + max(added - 1, 0)
                 old, new = old + removed, new + added
             offset = new - old
-        return line + offset + self.shift, line + offset + self.shift
+        return line + offset, line + offset
 
     def original_text(self) -> str:
-        """The file before the plan. Its lines are `shift` below the plan's line numbers."""
+        """The file before the plan."""
         lines = list(self.lines)
         for hunk in reversed(self.hunks):
-            start = hunk.new_start - 1 + self.shift
+            start = hunk.new_start - 1
             lines[start : start + len(hunk.new)] = [text.rstrip("\r\n") for text in hunk.old]
         return "\n".join(lines) + "\n"
 
 
 def build_line_map(hunks: list[str], patched_text: str) -> LineMap | None:
-    """Read the plan's unified diff. None if it does not fit exactly one place in the file."""
+    """Read the plan's unified diff. None if it does not fit the file at the lines it names."""
     lines = patched_text.splitlines()
     if len(lines) != len(patched_text.removesuffix("\n").split("\n")):
         return None  # form feeds etc.: the diff and the parser would count lines differently
     parsed = _parse_hunks("".join(hunks))
-    if not parsed:
-        return None
-    here = list(range(1, len(lines) + 1))
-    if _fits(parsed, lines, 0):
-        return LineMap(parsed, 0, lines, here)
-    first, last = parsed[0], parsed[-1]
-    lowest, highest = 1 - first.new_start, len(lines) + 1 - last.new_start - len(last.new)
-    shifts = [shift for shift in range(lowest, highest + 1) if _fits(parsed, lines, shift)]
-    if shifts:
-        return LineMap(parsed, shifts[0], lines, here) if len(shifts) == 1 else None
-    return _fit_despite_blank_lines(parsed[0], lines) if len(parsed) == 1 else None
+    return LineMap(parsed, lines) if parsed and _fits(parsed, lines) else None
 
 
-def _fit_despite_blank_lines(hunk: _Hunk, lines: list[str]) -> LineMap | None:
-    """Like above for a single hunk in which only blank lines were added or removed since."""
-    new_side = [(marker, text.strip()) for marker, text in hunk.lines if marker != "-"]
-    wanted = [None if marker == "+" else text for marker, text in new_side if text]
-    solid = [number for number, line in enumerate(lines, start=1) if line.strip()]
-    fits = [
-        start
-        for start in range(len(solid) - len(wanted) + 1)
-        if all(
-            text is None or text == lines[number - 1].strip()
-            for text, number in zip(wanted, solid[start:], strict=False)
-        )
-    ]
-    if len(fits) != 1 or not wanted:
-        return None
-    used = solid[fits[0] : fits[0] + len(wanted)]
-    numbers = list(range(1, used[0]))
-    shift = len(numbers) + 1 - hunk.new_start
-    laid_out = lines[: used[0] - 1]
-    remaining = iter(used)
-    for _, text in new_side:
-        number = next(remaining) if text else 0
-        numbers.append(number or (numbers[-1] if numbers else 1))
-        laid_out.append(lines[number - 1] if number else "")
-    laid_out += lines[used[-1] :]
-    numbers += range(used[-1] + 1, len(lines) + 1)
-    return LineMap([hunk], shift, laid_out, numbers)
-
-
-def _fits(hunks: list[_Hunk], lines: list[str], shift: int) -> bool:
+def _fits(hunks: list[_Hunk], lines: list[str]) -> bool:
     for hunk in hunks:
-        start = hunk.new_start - 1 + shift
-        actual = lines[start : start + len(hunk.new)] if start >= 0 else []
+        start = hunk.new_start - 1
+        actual = lines[start : start + len(hunk.new)]
         if len(actual) != len(hunk.new) or any(
             text is not None and text.rstrip("\r\n") != line
             for text, line in zip(hunk.new, actual, strict=True)
@@ -227,8 +183,8 @@ def match_sites(
         if line_map is None:
             for site in own:
                 unmatched[site.call_id] = (
-                    f"The plan's diff does not fit {file} in exactly one place, so the planned "
-                    f"call site at line {site.start_line} cannot be located"
+                    f"The plan's diff does not fit {file}, so the planned call site at line "
+                    f"{site.start_line} cannot be located"
                 )
             continue
         for low, high, group in _groups(own, line_map):
