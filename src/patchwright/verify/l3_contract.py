@@ -43,6 +43,7 @@ from patchwright.verify.l2 import L2Result
 from patchwright.verify.l3_arguments import DictContents, dict_contents
 from patchwright.verify.l3_forms import FormError, decode_form
 from patchwright.verify.l3_global_key import key_dependents, removed_global_keys
+from patchwright.verify.l3_late_clients import newly_missing_clients
 from patchwright.verify.l3_leftovers import Leftover, find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_rewrites import unproven_rewrites
@@ -721,6 +722,42 @@ def leftover_checks(
     return checks
 
 
+def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
+    """Failed checks for functions that depend on a client the patch only creates later."""
+    checks: list[ContractCheck] = []
+    for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
+        versions = _before_and_after(plan, repo, rel)
+        if isinstance(versions, str):
+            continue  # every planned call in this file is reported as not located
+        checks += [
+            ContractCheck(
+                call_id=f"client:{rel}:{line}",
+                method="sdk_signature",
+                ok=False,
+                detail=f"`{name}` may not exist yet when this function runs: the patch creates it, "
+                "or first uses it, somewhere that does not always run before",
+            )
+            for line, name in newly_missing_clients(*versions)
+        ]
+    return checks
+
+
+def _before_and_after(
+    plan: PatchPlan, repo: Path, rel: str
+) -> tuple[FileScopes, FileScopes] | str:
+    """A patched file as it was before and as it is now, or why that cannot be told."""
+    try:
+        text = (repo / rel).read_text(encoding="utf-8")
+        patched = FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
+        line_map = _line_map_for(plan, rel, text)
+        if line_map is None:
+            return "the plan's diff does not fit the file"
+        original = FileScopes(ast.parse(line_map.original_text()), frozenset(_CLIENT_CTORS))
+    except (OSError, SyntaxError, ValueError) as exc:
+        return str(exc)
+    return original, patched
+
+
 def _rewrite_checks(
     spec: ChangeSpec, plan: PatchPlan, repo: Path, matched: dict[str, Occurrence]
 ) -> list[ContractCheck]:
@@ -729,15 +766,9 @@ def _rewrite_checks(
         return []
     checks: list[ContractCheck] = []
     for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
-        try:
-            text = (repo / rel).read_text(encoding="utf-8")
-            patched = FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
-            line_map = _line_map_for(plan, rel, text)
-            if line_map is None:
-                raise ValueError("the plan's diff does not fit the file")
-            original = FileScopes(ast.parse(line_map.original_text()), frozenset(_CLIENT_CTORS))
-        except (OSError, SyntaxError, ValueError) as exc:
-            detail = f"Cannot check which response accesses were rewritten in {rel}: {exc}"
+        versions = _before_and_after(plan, repo, rel)
+        if isinstance(versions, str):
+            detail = f"Cannot check which response accesses were rewritten in {rel}: {versions}"
             checks.append(
                 ContractCheck(
                     call_id=f"rewrite:{rel}:1", method="sdk_signature", ok=False, detail=detail
@@ -745,7 +776,7 @@ def _rewrite_checks(
             )
             continue
         planned = {(o.line, o.col) for o in matched.values() if o.file == rel and o.kind == "call"}
-        unproven = unproven_rewrites(original, patched, planned)
+        unproven = unproven_rewrites(*versions, planned)
         for line, code in dict.fromkeys((node.lineno, ast.unparse(node)) for node in unproven):
             detail = (
                 f"The patch rewrote a dict access to `{code}`, but this is not proven to be an "
@@ -1133,6 +1164,7 @@ def run_l3(
     files = _load_source_files(patched_repo)
     probes, pin_checks, missing, matched = _collect_patched_probes(patched_repo, spec, plan, files)
     checks: list[ContractCheck] = _response_checks(spec, matched, files)
+    checks += _missing_client_checks(plan, patched_repo)
     checks += _rewrite_checks(spec, plan, patched_repo, matched)
     checks += leftover_checks(spec, patched_repo, files, matched, plan=plan)
     uncovered: list[str] = [c.call_id for c in checks]

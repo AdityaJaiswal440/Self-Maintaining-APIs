@@ -13,13 +13,19 @@ import builtins
 
 from patchwright.patch.tier_a_libcst.response_access import _RESPONSE_ATTR_KEYS as RESPONSE_KEYS
 from patchwright.verify.l3_arguments import set_only_in_its_scope, value_at
-from patchwright.verify.l3_scopes import Binding, FileScopes, FunctionNode, Scope
+from patchwright.verify.l3_scopes import (
+    Binding,
+    FileScopes,
+    FunctionNode,
+    Scope,
+    owner_numbers,
+    same_layout,
+)
 
 _RESPONSE_CALL = ".chat.completions.create"
 _LINKS = RESPONSE_KEYS | {"function"}
 # What reading `None["x"]` or `None.x` raises. The patch swaps one error for another.
 _READ_ERRORS = (TypeError, KeyError, AttributeError)
-_OWNERS = (FunctionNode, ast.Lambda, ast.ClassDef)
 
 
 def unproven_rewrites(
@@ -30,11 +36,11 @@ def unproven_rewrites(
     `planned` holds the (line, column) of the patched calls that L3 checks as planned sites.
     """
     before, after = _accesses(original), _accesses(patched)
-    same_layout = _layout(original) == _layout(patched)
+    comparable = same_layout(original, patched)
     unproven = []
     for place, nodes in after.items():
         old = before.get(place, [])
-        if same_layout and len(old) == len(nodes):
+        if comparable and len(old) == len(nodes):
             pairs = zip(old, nodes, strict=True)
             rewritten = [new for was, new in pairs if isinstance(was, ast.Subscript)]
         else:  # cannot tell which ones changed
@@ -47,18 +53,9 @@ def unproven_rewrites(
     return sorted(unproven, key=lambda node: (node.lineno, node.col_offset))
 
 
-def _owners(scopes: FileScopes) -> dict[ast.AST, int]:
-    nodes = (n for n in ast.walk(scopes.tree) if isinstance(n, _OWNERS))
-    return {node: number for number, node in enumerate(nodes, start=1)}
-
-
-def _layout(scopes: FileScopes) -> list[tuple[str, str]]:
-    return [(type(node).__name__, getattr(node, "name", "")) for node in _owners(scopes)]
-
-
 def _accesses(scopes: FileScopes) -> dict[tuple[int, str, str], list[ast.expr]]:
     """`r["x"]` and `r.x` per (enclosing function, `r`, `x`), in reading order."""
-    owners = _owners(scopes)
+    owners = owner_numbers(scopes)
     found: dict[tuple[int, str, str], list[ast.expr]] = {}
     for node in ast.walk(scopes.tree):
         if isinstance(node, ast.Attribute):

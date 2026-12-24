@@ -11,9 +11,11 @@ from patchwright.verify.l3_contract import run_l3
 from patchwright.verify.l3_scopes import FileScopes
 from tests.test_l3_hardening import (
     OPENAI_V1,
+    STRIPE_CLIENT,
     load_spec,
     migrated_repo,
     openai_py,  # noqa: F401 - fixture
+    stripe_py,  # noqa: F401 - fixture
 )
 
 RETIRE = "openai-model-retire-gpt-4-0613"
@@ -118,14 +120,90 @@ def test_migration_with_a_near_miss_fails(name: str, tmp_path: Path, openai_py: 
     assert not result.ok
 
 
-def test_api_key_set_in_the_main_block_passes(tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
-    source = (
-        "import openai\n\n\ndef ask(q):\n"
-        '    return openai.ChatCompletion.create(model="gpt-4o", messages=q)\n\n\n'
-        'if __name__ == "__main__":\n    openai.api_key = "k"\n    ask([])\n'
+# ---------- the patch must not create a new way for the client to be missing ----------
+OLD = '    return openai.ChatCompletion.create(model="gpt-4o", messages=q)\n\n\n'
+V0_ASK = f"def ask(q):\n{OLD}"
+V0_LAZY = "client = None\n\n\ndef setup():\n    global client\n    client = OpenAI()\n\n\n"
+V0_MAIN = 'if __name__ == "__main__":\n    {}\n    ask([])\n'
+KEY = 'openai.api_key = "k"'
+V0_HEAD = "import os\n\nimport openai\nfrom openai import OpenAI\n\n"
+
+PATCH_MAKES_IT_MISSING = {
+    "key-set-in-the-main-block": V0_ASK + V0_MAIN.format(KEY),
+    "key-set-in-a-branch-of-the-main-block": V0_ASK
+    + f"if __name__ == '__main__':\n    if ask:\n        {KEY}\n    ask([])\n",
+    "key-set-in-another-branch": V0_ASK + f"if ask:\n    {KEY}\n",
+    "used-by-a-method": f"class Bot:\n    def ask(self, q):\n    {OLD}".replace("\n\n\n", "\n\n")
+    + V0_MAIN.format(KEY),
+    "used-by-a-lambda": 'ask = lambda q: openai.ChatCompletion.create(model="gpt-4o", messages=q)\n'
+    + V0_MAIN.format(KEY),
+    "key-set-behind-a-global": "client = None\n\n\ndef setup():\n    global client\n"
+    f"    {KEY}\n\n\n{V0_ASK}",
+    "module-key-that-main-replaces": f"openai.api_key = os.getenv('K')\n\n\n{V0_ASK}"
+    + V0_MAIN.format(KEY),
+    "second-client-behind-a-global": V0_LAZY
+    + f"def reset():\n    global client\n    {KEY}\n\n\n"
+    + V0_ASK,
+    "key-in-main-next-to-an-existing-client": V0_ASK
+    + V0_MAIN.format(f"client = OpenAI()\n    {KEY}"),
+}
+
+
+@pytest.mark.parametrize("name", PATCH_MAKES_IT_MISSING)
+def test_client_the_patch_creates_late_fails(name: str, tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
+    repo, plan = migrated_repo(
+        tmp_path, OPENAI_V1, {"app.py": V0_HEAD + PATCH_MAKES_IT_MISSING[name]}
     )
-    repo, plan = migrated_repo(tmp_path, OPENAI_V1, {"app.py": source})
-    result = run_l3(
-        spec=load_spec(OPENAI_V1), plan=plan, patched_repo=repo, target_python=openai_py
-    )
+    assert plan.call_ids
+    spec = load_spec(OPENAI_V1)
+    result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=openai_py)
+    assert not result.ok
+    found = [c for c in result.checks if c.call_id.startswith("client:app.py:")]
+    assert found, result.checks
+    lines = (repo / "app.py").read_text(encoding="utf-8").splitlines()
+    assert all("client" in lines[int(c.call_id.rsplit(":", 1)[1]) - 1] for c in found)
+
+
+STILL_FINE = {
+    "module-key": f"{KEY}\n\n\n{V0_ASK}",
+    "used-only-inside-the-main-block": f"if __name__ == '__main__':\n    {KEY}\n    q = []\n"
+    + OLD.replace("return ", "print(").replace("=q)", "=q))"),
+    "function-inside-the-main-block": f"if __name__ == '__main__':\n    {KEY}\n\n    def ask(q):\n    "
+    + OLD.rstrip("\n")
+    + "\n\n    ask([])\n",
+    "key-set-in-the-function-that-uses-it": f"def ask(q):\n    {KEY}\n{OLD}",
+    "existing-late-client-of-another-name": V0_LAZY.replace("client", "other")
+    + f"{KEY}\n\n\n{V0_ASK}",
+}
+
+
+@pytest.mark.parametrize("name", STILL_FINE)
+def test_client_that_cannot_be_missing_passes(name: str, tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
+    repo, plan = migrated_repo(tmp_path, OPENAI_V1, {"app.py": V0_HEAD + STILL_FINE[name]})
+    assert plan.call_ids
+    spec = load_spec(OPENAI_V1)
+    result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=openai_py)
     assert result.ok, [c for c in result.checks if not c.ok]
+
+
+STRIPE_ASK = "def ask(q):\n    return stripe.Customer.create(email=q)\n\n\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The old call did not use `client`; the patch makes it depend on setup() being called.
+        "client = None\n\n\ndef setup():\n    global client\n    client = StripeClient('k')\n\n\n"
+        + STRIPE_ASK,
+        STRIPE_ASK + V0_MAIN.format("stripe.api_key = 'k'"),
+    ],
+    ids=["old-call-moved-onto-a-lazy-client", "key-set-in-the-main-block"],
+)
+def test_stripe(body: str, tmp_path: Path, stripe_py: Path) -> None:  # noqa: F811
+    source = f"import stripe\nfrom stripe import StripeClient\n\n{body}"
+    repo, plan = migrated_repo(tmp_path, STRIPE_CLIENT, {"app.py": source})
+    assert plan.call_ids
+    spec = load_spec(STRIPE_CLIENT)
+    result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=stripe_py)
+    assert not result.ok
+    assert any(c.call_id.startswith("client:app.py:") for c in result.checks), result.checks

@@ -258,11 +258,15 @@ class FileScopes:
             node = self.parents.get(node)
         return node is not None
 
+    @staticmethod
+    def is_main_block(stmt: ast.stmt) -> bool:
+        return isinstance(stmt, ast.If) and _is_main_check(stmt.test)
+
     def _in_main_block(self, binding: Binding, name: str) -> bool:
         """Always assigned by `if __name__ == "__main__":` at the top level of the file."""
         return any(
-            isinstance(stmt, ast.If)
-            and _is_main_check(stmt.test)
+            self.is_main_block(stmt)
+            and isinstance(stmt, ast.If)
             and _block_binds(stmt.body, name)
             and any(binding.node is inner for inner in ast.walk(stmt))
             for stmt in self.tree.body
@@ -348,7 +352,7 @@ class FileScopes:
             in_with = isinstance(parent, ast.With | ast.AsyncWith) and node in parent.body
             if in_with and use.id in _targets(parent):
                 return True
-            if any(_binds(stmt, use.id) for stmt in preceding(parent, node)):
+            if any(always_binds(stmt, use.id) for stmt in preceding(parent, node)):
                 return True
             deferred = deferred or isinstance(parent, FunctionNode | ast.Lambda)
             node = parent
@@ -366,6 +370,22 @@ def preceding(parent: ast.AST, node: ast.AST) -> list[ast.stmt]:
             index = next(i for i, item in enumerate(value) if item is node)
             return [item for item in reversed(value[:index]) if isinstance(item, ast.stmt)]
     return []
+
+
+def owner_numbers(scopes: FileScopes) -> dict[ast.AST, int]:
+    """Functions, lambdas and classes, numbered in an order that patches do not change."""
+    owners = (FunctionNode, ast.Lambda, ast.ClassDef)
+    nodes = (node for node in ast.walk(scopes.tree) if isinstance(node, owners))
+    return {node: number for number, node in enumerate(nodes, start=1)}
+
+
+def same_layout(one: FileScopes, other: FileScopes) -> bool:
+    """Whether both files have the same functions and classes, so their numbers can be compared."""
+
+    def names(scopes: FileScopes) -> list[tuple[str, str]]:
+        return [(type(n).__name__, getattr(n, "name", "")) for n in owner_numbers(scopes)]
+
+    return names(one) == names(other)
 
 
 def _is_none(value: ast.expr | None) -> bool:
@@ -412,7 +432,7 @@ def _targets(stmt: ast.AST) -> Iterator[str]:
 
 
 def _block_binds(block: list[ast.stmt], name: str) -> bool:
-    return any(_binds(stmt, name) for stmt in block)
+    return any(always_binds(stmt, name) for stmt in block)
 
 
 def _binds_or_leaves(block: list[ast.stmt], name: str) -> bool:
@@ -420,7 +440,7 @@ def _binds_or_leaves(block: list[ast.stmt], name: str) -> bool:
     return _block_binds(block, name) or (bool(block) and isinstance(block[-1], leaves))
 
 
-def _binds(stmt: ast.stmt, name: str) -> bool:
+def always_binds(stmt: ast.stmt, name: str) -> bool:
     """True if running past `stmt` means `name` was certainly assigned."""
     if name in _targets(stmt):
         return True
