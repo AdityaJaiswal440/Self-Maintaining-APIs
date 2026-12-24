@@ -575,7 +575,15 @@ def _line_map_for(plan: PatchPlan, rel_file: str, patched_text: str) -> LineMap 
     patches = [p for p in plan.patches if p.file == rel_file and p.role != PatchRole.TEST_MOCK]
     if len(patches) != 1:
         return None
-    return build_line_map(patches[0].hunks, patched_text.splitlines())
+    return build_line_map(patches[0].hunks, patched_text)
+
+
+def _starts_and_ends_code(site: PlannedSite, original: ast.Module) -> bool:
+    """Whether the rebuilt pre-patch file really has code at the position the plan names."""
+    spans = [n for n in ast.walk(original) if isinstance(n, ast.expr | ast.stmt)]
+    return any((n.lineno, n.col_offset) == (site.start_line, site.start_col) for n in spans) and any(
+        (n.end_lineno, n.end_col_offset) == (site.end_line, site.end_col) for n in spans
+    )
 
 
 def _collect_patched_probes(
@@ -583,8 +591,8 @@ def _collect_patched_probes(
     spec: ChangeSpec,
     plan: PatchPlan,
     files: dict[str, FileScopes],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str], dict[str, list[Occurrence]]]:
-    """Match every planned call site to its post-patch call(s).
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str], dict[str, Occurrence]]:
+    """Match every planned call site to its one post-patch call.
 
     Returns (probes, pin_checks, missing, matched). Every ID in `plan.call_ids` ends up in exactly one of
     the three: probed, pin-checked, or in `missing` with the reason it could not be matched.
@@ -602,43 +610,56 @@ def _collect_patched_probes(
         else:
             sites.append(
                 PlannedSite(
-                    call_id, site.span.file, site.span.start_line, site.span.end_line, accepts
+                    call_id,
+                    site.span.file,
+                    site.span.start_line,
+                    site.span.start_col,
+                    site.span.end_line,
+                    site.span.end_col,
+                    accepts,
                 )
             )
 
-    occurrences: dict[str, list[Occurrence]] = {}
+    originals: dict[str, list[Occurrence]] = {}
+    patched: dict[str, list[Occurrence]] = {}
     line_maps: dict[str, LineMap | None] = {}
     for rel_file in sorted({s.file for s in sites}):
         try:
             text = (patched_repo / rel_file).read_text(encoding="utf-8")
             scopes = files.get(rel_file) or FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
+            line_map = _line_map_for(plan, rel_file, text)
+            if line_map is None:
+                continue
+            before = FileScopes(ast.parse(line_map.original_text()), frozenset(_CLIENT_CTORS))
         except (OSError, SyntaxError, UnicodeDecodeError):
-            occurrences[rel_file] = []
             continue
-        occurrences[rel_file] = _scan_occurrences(rel_file, scopes, spec)
-        line_maps[rel_file] = _line_map_for(plan, rel_file, text)
+        ast.increment_lineno(before.tree, -line_map.shift)
+        if not all(_starts_and_ends_code(s, before.tree) for s in sites if s.file == rel_file):
+            continue
+        line_maps[rel_file] = line_map
+        patched[rel_file] = _scan_occurrences(rel_file, scopes, spec)
+        originals[rel_file] = _scan_occurrences(rel_file, before, spec)
 
-    matched, unmatched = match_sites(sites, occurrences, line_maps)
+    matched, unmatched = match_sites(sites, originals, patched, line_maps)
     missing.update(unmatched)
 
     probes: list[dict[str, Any]] = []
     pin_checks: list[dict[str, Any]] = []
-    for call_id, occs in matched.items():
-        for index, occ in enumerate(occs):
-            if occ.kind in ("pin_assign", "pin_dict"):
-                pin_checks.append({"call_id": call_id, **occ.data})
-            else:
-                is_pin_ctor = bool(occ.data.get("is_ctor") and occ.data.get("has_stripe_version"))
-                probes.append(
-                    {
-                        **occ.data,
-                        "call_id": f"{call_id}#{index}",
-                        "planned_id": call_id,
-                        "is_pin_ctor": is_pin_ctor,
-                        "file": occ.file,
-                        "line": occ.line,
-                    }
-                )
+    for call_id, occ in matched.items():
+        if occ.kind in ("pin_assign", "pin_dict"):
+            pin_checks.append({"call_id": call_id, **occ.data})
+        else:
+            is_pin_ctor = bool(occ.data.get("is_ctor") and occ.data.get("has_stripe_version"))
+            probes.append(
+                {
+                    **occ.data,
+                    "call_id": call_id,
+                    "planned_id": call_id,
+                    "is_pin_ctor": is_pin_ctor,
+                    "file": occ.file,
+                    "line": occ.line,
+                }
+            )
     return probes, pin_checks, missing, matched
 
 
@@ -658,11 +679,11 @@ def leftover_checks(
     spec: ChangeSpec,
     patched_repo: Path,
     files: dict[str, FileScopes] | None = None,
-    matched: dict[str, list[Occurrence]] | None = None,
+    matched: dict[str, Occurrence] | None = None,
 ) -> list[ContractCheck]:
     """Failed checks for old usage covered by the spec that the plan did not migrate."""
     files = _load_source_files(patched_repo) if files is None else files
-    planned = {occ.node for occs in (matched or {}).values() for occ in occs if occ.node}
+    planned = {occ.node for occ in (matched or {}).values() if occ.node}
     checks = [
         ContractCheck(
             call_id=f"leftover:{item.file}:{item.line}",
@@ -686,17 +707,16 @@ def leftover_checks(
 
 
 def _response_checks(
-    spec: ChangeSpec, matched: dict[str, list[Occurrence]], files: dict[str, FileScopes]
+    spec: ChangeSpec, matched: dict[str, Occurrence], files: dict[str, FileScopes]
 ) -> list[ContractCheck]:
     """Failed checks for migrated calls whose response may still be used the old way."""
     if not any(r.kind == RuleKind.RESPONSE_ATTR_ACCESS for r in spec.deterministic_codemod_rule):
         return []
     sources: dict[str, list[ast.Call]] = {}
-    for call_id, occs in matched.items():
-        for occ in occs:
-            is_api_call = occ.kind == "call" and not occ.data["is_ctor"] and occ.file in files
-            if is_api_call and isinstance(occ.node, ast.Call):
-                sources.setdefault(call_id, []).append(occ.node)
+    for call_id, occ in matched.items():
+        is_api_call = occ.kind == "call" and not occ.data["is_ctor"] and occ.file in files
+        if is_api_call and isinstance(occ.node, ast.Call):
+            sources[call_id] = [occ.node]
     if not sources:
         return []
     tracker = ResponseTracker(files, spec.sdk_package)
