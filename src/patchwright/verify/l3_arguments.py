@@ -82,6 +82,15 @@ def _keyword_contents(scopes: FileScopes, call: ast.Call, depth: int) -> DictCon
     return out
 
 
+def value_at(scopes: FileScopes, use: ast.Name) -> Binding | None:
+    """The one assignment a name certainly has its value from where it is used."""
+    found = scopes.bindings_of(use)
+    if found is None:
+        return None
+    always, deferred, in_loop = _path(scopes, use, found[0])
+    return _source(found[1], always, use, deferred=deferred, in_loop=in_loop)
+
+
 def _name_contents(scopes: FileScopes, use: ast.Name, depth: int) -> DictContents:
     found = scopes.bindings_of(use)
     if found is None:
