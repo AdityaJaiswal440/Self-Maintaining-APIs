@@ -2,24 +2,33 @@
 
 The patch engine recognises response variables by name for a whole file, so a plain dict with the
 same name in another function is rewritten too, and then breaks at runtime. Each rewrite has to be
-proven here: in its own scope, the variable can only hold the result of a completion call.
+proven here: in its own scope, the variable can only hold the result of a completion call, or None
+until a planned call has set it.
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
 
 from patchwright.patch.tier_a_libcst.response_access import _RESPONSE_ATTR_KEYS as RESPONSE_KEYS
-from patchwright.verify.l3_arguments import value_at
-from patchwright.verify.l3_scopes import Binding, FileScopes, FunctionNode
+from patchwright.verify.l3_arguments import set_only_in_its_scope, value_at
+from patchwright.verify.l3_scopes import Binding, FileScopes, FunctionNode, Scope
 
 _RESPONSE_CALL = ".chat.completions.create"
 _LINKS = RESPONSE_KEYS | {"function"}
+# What reading `None["x"]` or `None.x` raises. The patch swaps one error for another.
+_READ_ERRORS = (TypeError, KeyError, AttributeError)
 _OWNERS = (FunctionNode, ast.Lambda, ast.ClassDef)
 
 
-def unproven_rewrites(original: FileScopes, patched: FileScopes) -> list[ast.Attribute]:
-    """Attributes in `patched` that were dict accesses in `original` and are not proven right."""
+def unproven_rewrites(
+    original: FileScopes, patched: FileScopes, planned: set[tuple[int, int]]
+) -> list[ast.Attribute]:
+    """Attributes in `patched` that were dict accesses in `original` and are not proven right.
+
+    `planned` holds the (line, column) of the patched calls that L3 checks as planned sites.
+    """
     before, after = _accesses(original), _accesses(patched)
     same_layout = _layout(original) == _layout(patched)
     unproven = []
@@ -33,7 +42,7 @@ def unproven_rewrites(original: FileScopes, patched: FileScopes) -> list[ast.Att
         unproven += [
             node
             for node in rewritten
-            if isinstance(node, ast.Attribute) and not _is_on_response(patched, node)
+            if isinstance(node, ast.Attribute) and not _is_on_response(patched, node, planned)
         ]
     return sorted(unproven, key=lambda node: (node.lineno, node.col_offset))
 
@@ -76,7 +85,9 @@ def _root(node: ast.expr) -> ast.Name | None:
     return node if isinstance(node, ast.Name) else None
 
 
-def _is_on_response(scopes: FileScopes, access: ast.Attribute) -> bool:
+def _is_on_response(
+    scopes: FileScopes, access: ast.Attribute, planned: set[tuple[int, int]]
+) -> bool:
     link: ast.expr = access.value
     while isinstance(link, ast.Subscript | ast.Attribute):
         if isinstance(link, ast.Attribute) and link.attr not in _LINKS:
@@ -88,7 +99,73 @@ def _is_on_response(scopes: FileScopes, access: ast.Attribute) -> bool:
         return False
     source = value_at(scopes, link)
     candidates = found[1] if source is None else [source]
-    return all(_is_response(scopes, binding) for binding in candidates)
+    if all(_is_response(scopes, binding) for binding in candidates):
+        return True
+    return _is_none_or_planned(scopes, link, *found, planned) and not _error_is_caught(
+        scopes, access
+    )
+
+
+def _is_none_or_planned(
+    scopes: FileScopes,
+    use: ast.Name,
+    home: Scope,
+    bindings: list[Binding],
+    planned: set[tuple[int, int]],
+) -> bool:
+    """Every assignment, all in the function that reads it, is None or a planned response.
+
+    If it is still None, the old code failed at this place as well.
+    """
+    scope: Scope | None = scopes.scope_of[use]
+    while scope is not None and scope.kind == "comprehension":
+        scope = scope.parent
+    if scope is not home or not set_only_in_its_scope(scopes, home, bindings):
+        return False
+    calls = [b for b in bindings if not _is_none_value(b)]
+    return bool(calls) and all(
+        _is_response(scopes, b) and _call_position(b) in planned for b in calls
+    )
+
+
+def _is_none_value(binding: Binding) -> bool:
+    is_none = isinstance(binding.value, ast.Constant) and binding.value.value is None
+    return binding.kind == "value" and is_none
+
+
+def _call_position(binding: Binding) -> tuple[int, int]:
+    value = binding.value.value if isinstance(binding.value, ast.Await) else binding.value
+    return value.lineno, value.col_offset  # type: ignore[union-attr]
+
+
+def _error_is_caught(scopes: FileScopes, access: ast.Attribute) -> bool:
+    """Inside a `try` (or `suppress`) that may react to the error of reading from None."""
+    node: ast.AST = access
+    while (parent := scopes.parents.get(node)) is not None:
+        if isinstance(parent, FunctionNode | ast.Lambda):
+            return False
+        if isinstance(parent, ast.Try | ast.TryStar) and node in parent.body:
+            if any(_may_catch(scopes, handler.type) for handler in parent.handlers):
+                return True
+        elif isinstance(parent, ast.With | ast.AsyncWith) and node in parent.body:
+            for item in parent.items:
+                if "suppress" in ast.unparse(item.context_expr):
+                    return True
+        node = parent
+    return False
+
+
+def _may_catch(scopes: FileScopes, caught: ast.expr | None) -> bool:
+    if caught is None:
+        return True
+    if isinstance(caught, ast.Tuple):
+        return any(_may_catch(scopes, item) for item in caught.elts)
+    if isinstance(caught, ast.Name) and scopes.bindings_of(caught) is None:
+        known = getattr(builtins, caught.id, None)
+        if isinstance(known, type):
+            return any(issubclass(error, known) for error in _READ_ERRORS)
+    resolved = scopes.resolve(caught)
+    return resolved is None or resolved.dotted.split(".")[0] != "openai"
 
 
 def _is_list_item(node: ast.Subscript) -> bool:

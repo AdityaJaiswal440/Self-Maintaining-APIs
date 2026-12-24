@@ -87,8 +87,18 @@ def value_at(scopes: FileScopes, use: ast.Name) -> Binding | None:
     found = scopes.bindings_of(use)
     if found is None:
         return None
+    if not set_only_in_its_scope(scopes, *found):
+        return None
     always, deferred, in_loop = _path(scopes, use, found[0])
     return _source(found[1], always, use, deferred=deferred, in_loop=in_loop)
+
+
+def set_only_in_its_scope(scopes: FileScopes, home: Scope, bindings: list[Binding]) -> bool:
+    """False if another function changes the name with `global` or `nonlocal`."""
+    return all(
+        isinstance(binding.node, ast.arg) or scopes.scope_of.get(binding.node) is home
+        for binding in bindings
+    )
 
 
 def _name_contents(scopes: FileScopes, use: ast.Name, depth: int) -> DictContents:
@@ -96,6 +106,8 @@ def _name_contents(scopes: FileScopes, use: ast.Name, depth: int) -> DictContent
     if found is None:
         return UNKNOWN
     home, bindings = found
+    if not set_only_in_its_scope(scopes, home, bindings):
+        return UNKNOWN
     always, deferred, in_loop = _path(scopes, use, home)
     source = _source(bindings, always, use, deferred=deferred, in_loop=in_loop)
     if source is None or source.value is None:

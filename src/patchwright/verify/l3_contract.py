@@ -721,7 +721,9 @@ def leftover_checks(
     return checks
 
 
-def _rewrite_checks(spec: ChangeSpec, plan: PatchPlan, repo: Path) -> list[ContractCheck]:
+def _rewrite_checks(
+    spec: ChangeSpec, plan: PatchPlan, repo: Path, matched: dict[str, Occurrence]
+) -> list[ContractCheck]:
     """Failed checks for `r["x"]` -> `r.x` changes on something not proven to be a response."""
     if not any(r.kind == RuleKind.RESPONSE_ATTR_ACCESS for r in spec.deterministic_codemod_rule):
         return []
@@ -742,9 +744,9 @@ def _rewrite_checks(spec: ChangeSpec, plan: PatchPlan, repo: Path) -> list[Contr
                 )
             )
             continue
-        for line, code in dict.fromkeys(
-            (node.lineno, ast.unparse(node)) for node in unproven_rewrites(original, patched)
-        ):
+        planned = {(o.line, o.col) for o in matched.values() if o.file == rel and o.kind == "call"}
+        unproven = unproven_rewrites(original, patched, planned)
+        for line, code in dict.fromkeys((node.lineno, ast.unparse(node)) for node in unproven):
             detail = (
                 f"The patch rewrote a dict access to `{code}`, but this is not proven to be an "
                 "SDK response in this function"
@@ -1131,7 +1133,7 @@ def run_l3(
     files = _load_source_files(patched_repo)
     probes, pin_checks, missing, matched = _collect_patched_probes(patched_repo, spec, plan, files)
     checks: list[ContractCheck] = _response_checks(spec, matched, files)
-    checks += _rewrite_checks(spec, plan, patched_repo)
+    checks += _rewrite_checks(spec, plan, patched_repo, matched)
     checks += leftover_checks(spec, patched_repo, files, matched, plan=plan)
     uncovered: list[str] = [c.call_id for c in checks]
     warnings: list[str] = []

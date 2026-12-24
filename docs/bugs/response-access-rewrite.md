@@ -45,7 +45,7 @@ is assigned again after the call, and behind a plain dict (`r["metadata"]["name"
 ## What L3 does now
 
 Each rewrite must be on a variable that, in its own scope, can only hold the result of
-`chat.completions.create`. Otherwise L3 fails closed and the Guided Issue lists
+`chat.completions.create`, or None until a planned call sets it. Otherwise L3 fails closed and the Guided Issue lists
 `rewrite:<file>:<line>`. See `src/patchwright/verify/l3_rewrites.py` and
 `tests/test_l3_rewrites.py`.
 

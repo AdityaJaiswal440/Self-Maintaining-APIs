@@ -154,6 +154,13 @@ def test_shadowed_sdk_module_is_uncovered(tmp_path: Path, openai_py: Path) -> No
         (f"def ask(q):\n    with OpenAI() as client:\n        return {CALL}\n", True),
         (f"client = None\n\n\ndef ask(q):\n    return {CALL}\n", False),
         (f"def ask(q):\n    x = {CALL}\n    client = OpenAI()\n    return x\n", False),
+        (
+            (
+                "def ask(q):\n    def swap():\n        nonlocal client\n        client = q\n\n"
+                f"    client = OpenAI()\n    swap()\n    return {CALL}\n"
+            ),
+            False,
+        ),
     ],
 )
 def test_resolver_on_other_ways_to_get_a_client(body: str, proven: bool) -> None:

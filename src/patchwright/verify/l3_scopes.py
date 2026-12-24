@@ -57,7 +57,11 @@ class FileScopes:
         self.scope_of: dict[ast.AST, Scope] = {}
         self.attribute_stores: list[tuple[ast.Attribute, Binding]] = []
         self._direct: dict[ast.AST, Binding] = {}  # target node -> binding with a known value
+        self._nonlocal: list[tuple[Scope, str, Binding]] = []
         self._visit_all(tree.body, self.module, tree)
+        for scope, name, binding in self._nonlocal:  # the outer function is only complete now
+            home = self._home(name, scope) or scope
+            home.bindings.setdefault(name, []).append(binding)
 
     # ---------- building ----------
     def _visit_all(self, nodes: list, scope: Scope, parent: ast.AST) -> None:
@@ -71,7 +75,8 @@ class FileScopes:
         if name in scope.global_names:
             scope = self.module
         elif name in scope.nonlocal_names:
-            scope = self._home(name, scope) or scope
+            self._nonlocal.append((scope, name, binding))
+            return
         scope.bindings.setdefault(name, []).append(binding)
 
     def _visit(self, node: ast.AST, scope: Scope, parent: ast.AST) -> None:
