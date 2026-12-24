@@ -8,6 +8,7 @@ import pytest
 
 from patchwright.schemas import PatchPlan
 from patchwright.verify.l3_contract import L3Result, run_l3
+from patchwright.verify.l3_sites import Occurrence, PlannedSite, build_line_map, match_sites
 from tests.test_l3_hardening import (
     INVOICE,
     assert_accounted,
@@ -145,3 +146,17 @@ def test_positions_are_right_when_the_diff_has_several_hunks(
     failing = [c for c in result.checks if not c.ok]
     assert result.uncovered_call_ids == [failing[0].call_id]
     assert any(c.ok and c.call_id != failing[0].call_id for c in result.checks)
+
+
+def test_two_sites_cannot_share_the_only_call_that_fits_them() -> None:
+    """Three sites and three calls, but the first two sites both need the same call."""
+
+    def site(call_id: str, col: int, symbols: str) -> PlannedSite:
+        return PlannedSite(call_id, "f.py", 1, col, 1, col + 1, lambda occ: occ.symbol in symbols)
+
+    line_map = build_line_map(["@@ -1 +1 @@\n-old\n+new\n"], "new\n")
+    assert line_map is not None
+    found = [Occurrence("f.py", 1, col, "call", name, {}) for col, name in enumerate("XYZ")]
+    sites = [site("1", 0, "X"), site("2", 1, "X"), site("3", 2, "XYZ")]
+    matched, unmatched = match_sites(sites, {}, {"f.py": found}, {"f.py": line_map})
+    assert matched == {} and set(unmatched) == {"1", "2", "3"}
