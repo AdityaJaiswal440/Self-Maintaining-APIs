@@ -102,7 +102,7 @@ Evaluation is split between a **20-case Dev/Regression Suite (`S01â€“S10`, `O01â
 Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
 - The `patchwright` CLI (`src/patchwright/`): `run`, `scan`, `apply` and `registry`, with signed ChangeSpec loading, version scoping, call-site discovery, the blast-radius gate, and Tier-A (`libcst`) deterministic patches. The compiled Stripe/OpenAI registry is in `registry/`.
 - **Verification, all three layers** (`patchwright run --dry-run --full-verify`):
-  - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan.
+  - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan. Test files are not type-checked (L2 runs them), and type findings that only say a value may be `None` or is loosely typed are ignored. A failure is explained in `report.md` and `l1_result.json`.
   - **L2** behavioral: pytest in a hardened `--network none` Docker sandbox (base vs patched) with `StaleMockDiagnosis`, and a repair retry for stale mocks.
   - **L3** contract. Anything it cannot prove fails closed to a Guided Issue:
     - Every planned call is matched one to one to a patched call by its position, and checked against the SDK signature, `Unpack[TypedDict]` and the OpenAPI request schema. Positional arguments and dicts passed to the call are checked too.
