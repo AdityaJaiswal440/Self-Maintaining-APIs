@@ -59,7 +59,7 @@ def check(body: Any, encoding: str = "form"):
         "body": body,
         "encoding": encoding,
     }
-    (result,) = l3_contract._validate_recorded_requests([entry], spec_with(SCHEMA), [])
+    (result,) = l3_contract._validate_recorded_requests([entry], spec_with(SCHEMA))
     return result
 
 
@@ -166,7 +166,7 @@ def test_correct_payment_migration_passes_with_its_own_recording(
     )  # fmt: skip
     assert result.ok, [c for c in result.checks if not c.ok]
     (seen,) = [c for c in result.checks if c.method == "recorded_http"]
-    assert seen.call_id == plan.call_ids[0]
+    assert seen.ok
 
 
 def test_really_wrong_recorded_value_blocks_the_migration(
@@ -181,4 +181,4 @@ def test_really_wrong_recorded_value_blocks_the_migration(
         recorded_requests=recorded,
     )  # fmt: skip
     assert not result.ok
-    assert result.uncovered_call_ids == plan.call_ids
+    assert [c.method for c in result.checks if not c.ok] == ["recorded_http"]

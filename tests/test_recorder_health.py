@@ -88,16 +88,6 @@ def test_marker_of_an_earlier_run_does_not_count(
     assert warnings
 
 
-def test_incomplete_recording_never_counts_as_coverage() -> None:
-    """Good recordings of a broken run are ignored for coverage; bad ones still fail the call."""
-    good = l3_contract.ContractCheck(call_id="a", method="recorded_http", ok=True)
-    bad = l3_contract.ContractCheck(call_id="a", method="recorded_http", ok=False)
-    decide = l3_contract._recording_decides_coverage
-    assert decide([good], "a") is True
-    assert decide([good], "a", complete=False) is None
-    assert decide([good, bad], "a", complete=False) is False
-
-
 # ---------- real container ----------
 @pytest.fixture(scope="module")
 def sandbox_venv(tmp_path_factory: pytest.TempPathFactory) -> Path:

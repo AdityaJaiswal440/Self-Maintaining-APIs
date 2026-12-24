@@ -253,25 +253,8 @@ def test_unrelated_call_before_the_planned_one_does_not_take_its_id(
     assert result.uncovered_call_ids == plan.call_ids
 
 
-# ---------- Task 4: a recording only covers the call it can be linked to ----------
-from patchwright.schemas import ContractCheck
+# ---------- Task 4: a bad recording blocks, a good one covers nothing ----------
 from patchwright.verify import l3_contract
-
-
-def probe(planned_id: str, kwargs: list[str], **extra: object) -> dict:
-    return {
-        "call_id": f"{planned_id}#0",
-        "planned_id": planned_id,
-        "kind": "callable",
-        "symbol": "stripe.Invoice.create",
-        "kwarg_names": kwargs,
-        "positional_count": 0,
-        "params_keys": None,
-        "payload": {k: ("x", True) for k in kwargs},
-        "has_unresolved": False,
-        "is_ctor": False,
-        **extra,
-    }
 
 
 def recording(body: dict) -> dict:
@@ -286,61 +269,27 @@ def invoice_spec_with_schema() -> ChangeSpec:
     return spec.model_copy(update={"contract_schema_delta": delta})
 
 
-def test_recording_is_linked_to_the_call_with_the_same_body_keys() -> None:
-    probes = [probe("a", ["customer", "days_until_due"]), probe("b", ["customer"])]
-    checks = l3_contract._validate_recorded_requests(
-        [recording({"customer": "x"})], invoice_spec_with_schema(), probes
-    )
-    assert [(c.call_id, c.ok) for c in checks] == [("b", True)]
-
-
-@pytest.mark.parametrize(
-    "probes",
-    [
-        [probe("a", ["customer"]), probe("b", ["customer"])],  # two calls could have sent it
-        [probe("a", ["customer", "days_until_due"])],  # different keys
-        [probe("a", ["customer"], has_unresolved=True)],  # keys not fully known
-        [probe("a", ["customer"], is_ctor=True)],  # constructors send no request body
-    ],
-    ids=["ambiguous", "different-keys", "unresolved", "constructor"],
-)
-def test_recording_that_cannot_be_linked_is_extra_evidence_only(probes: list[dict]) -> None:
+def test_failed_recording_blocks() -> None:
     (check,) = l3_contract._validate_recorded_requests(
-        [recording({"customer": "x"})], invoice_spec_with_schema(), probes
-    )
-    assert check.call_id == "recorded_http:0" and check.ok
-
-
-def test_recording_is_not_linked_when_a_literal_value_differs() -> None:
-    one = probe("a", ["customer"], payload={"customer": ("cus_1", True)})
-    (check,) = l3_contract._validate_recorded_requests(
-        [recording({"customer": "cus_2"})], invoice_spec_with_schema(), [one]
-    )
-    assert check.call_id == "recorded_http:0"
-
-
-def test_failed_recording_blocks_even_when_it_cannot_be_linked() -> None:
-    (check,) = l3_contract._validate_recorded_requests(
-        [recording({"customer": 5})], invoice_spec_with_schema(), []
+        [recording({"customer": 5})], invoice_spec_with_schema()
     )
     assert not check.ok
     assert not L3Result(checks=[check]).ok
 
 
-def covers(rec_checks: list[ContractCheck], call_id: str = "a") -> bool:
-    return l3_contract._recording_decides_coverage(rec_checks, call_id) is True
-
-
-def test_only_a_recording_linked_to_that_call_counts_for_it() -> None:
-    good = ContractCheck(call_id="b", method="recorded_http", ok=True, detail="")
-    assert not covers([good], "a")  # a good recording of ANOTHER call
-    assert not covers([ContractCheck(call_id="recorded_http:0", method="recorded_http", ok=True)])
-    assert covers([ContractCheck(call_id="a", method="recorded_http", ok=True)])
-
-
-def test_a_failed_linked_recording_fails_the_call_even_if_another_passed() -> None:
-    checks = [
-        ContractCheck(call_id="a", method="recorded_http", ok=True),
-        ContractCheck(call_id="a", method="recorded_http", ok=False),
-    ]
-    assert l3_contract._recording_decides_coverage(checks, "a") is False
+def test_good_recording_does_not_cover_a_call_that_l3_cannot_check(
+    tmp_path: Path, stripe_py: Path
+) -> None:
+    source = (
+        "import stripe\n\n\ndef make(x):\n"
+        '    return stripe.Invoice.create(billing="send_invoice", **x)\n'
+    )
+    repo, plan = migrated_repo(tmp_path, INVOICE, {"billing.py": source})
+    result = run_l3(
+        spec=load_spec(INVOICE), plan=plan, patched_repo=repo, target_python=stripe_py,
+        recorded_requests=[recording({"customer": "x", "collection_method": "send_invoice"})],
+    )  # fmt: skip
+    (seen,) = [c for c in result.checks if c.method == "recorded_http"]
+    assert seen.ok and seen.call_id == "recorded_http:0"
+    assert not result.ok
+    assert set(result.uncovered_call_ids) >= set(plan.call_ids)

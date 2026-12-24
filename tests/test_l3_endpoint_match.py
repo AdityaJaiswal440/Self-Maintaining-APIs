@@ -16,7 +16,7 @@ def checks(
     url: str, method: str = "POST", spec_id: str = INVOICE, spec: ChangeSpec | None = None
 ) -> list:
     entry = {"method": method, "url": url, "body": WRONG_BODY, "encoding": "json"}
-    return l3_contract._validate_recorded_requests([entry], spec or load_spec(spec_id), [])
+    return l3_contract._validate_recorded_requests([entry], spec or load_spec(spec_id))
 
 
 @pytest.mark.parametrize(

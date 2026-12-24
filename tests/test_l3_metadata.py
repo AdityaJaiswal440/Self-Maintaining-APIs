@@ -95,5 +95,5 @@ def test_real_migration(argument: str, ok: bool, tmp_path: Path, stripe_py: Path
         recorded_requests=[{**entry, "encoding": "form"}],
     )  # fmt: skip
     assert result.ok is ok, result.checks
-    if ok:  # the number in the code and the text in the recording are the same value
-        assert plan.call_ids[0] in {c.call_id for c in result.checks if c.method == "recorded_http"}
+    (seen,) = [c for c in result.checks if c.method == "recorded_http"]
+    assert seen.ok

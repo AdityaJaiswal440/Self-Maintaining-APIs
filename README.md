@@ -109,7 +109,7 @@ Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
     - A name such as `client` only counts as the SDK client if it provably is one in that scope.
     - Old usage outside the plan is reported: old response access, `AsyncOpenAI` calls, old parameters, and calls that still need a `stripe.api_key` or `openai.api_key` the patch removes.
     - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
-    - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one only counts for a planned call if no other call could have sent it. If the recorder breaks, the run prints a warning and the recordings cover nothing.
+    - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one never stands in for the other checks. If the recorder breaks, the run prints a warning.
   - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now, with or without `--full-verify`.
 - The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
 

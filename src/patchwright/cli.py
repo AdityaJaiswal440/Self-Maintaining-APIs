@@ -372,7 +372,6 @@ def run(
             patched_repo=wt,
             target_python=envs.target_python,
             recorded_requests=recorded,
-            recordings_complete=not recorder_warnings,
         )
         if recorder_warnings:
             l3_res = l3_res.model_copy(
@@ -456,9 +455,9 @@ def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
 def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
     """Record the HTTP the patched repo's tests send, in the L2 target sandbox venv.
 
-    Returns (requests, warnings). Any recorder failure is a warning, and with a warning the
-    requests never count as coverage. Requests seen before a crash are still returned, because a
-    bad one must block. A healthy run without tests or without traffic is not a warning.
+    Returns (requests, warnings). Any recorder failure is a warning. Requests seen before a crash
+    are still returned, because a bad one must block. A healthy run without tests or without
+    traffic is not a warning.
     """
     venv = run_dir / "target-sandbox-venv"
     if not venv.is_dir():

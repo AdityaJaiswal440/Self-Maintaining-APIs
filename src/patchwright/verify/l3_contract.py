@@ -40,7 +40,7 @@ from patchwright.schemas import (
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
-from patchwright.verify.l3_arguments import DictContents, dict_contents
+from patchwright.verify.l3_arguments import dict_contents
 from patchwright.verify.l3_forms import FormError, decode_form
 from patchwright.verify.l3_global_key import (
     key_dependents,
@@ -52,7 +52,6 @@ from patchwright.verify.l3_leftovers import Leftover, find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_rewrites import unproven_rewrites
 from patchwright.verify.l3_scopes import FileScopes
-from patchwright.verify.l3_senders import possible_senders
 from patchwright.verify.l3_sites import (
     LineMap,
     Occurrence,
@@ -450,7 +449,6 @@ def _call_data(node: ast.Call, symbol: str, scopes: FileScopes) -> dict[str, Any
         "params_keys": None,
         "payload": {},
         "maybe_keys": [],
-        "explicit": [kw.arg for kw in node.keywords if kw.arg and kw.arg != "params"],
         "has_unresolved": any(isinstance(arg, ast.Starred) for arg in node.args),
         "is_ctor": symbol.endswith(".__init__"),
         "has_stripe_version": any(kw.arg == "stripe_version" for kw in node.keywords),
@@ -478,10 +476,7 @@ def _call_data(node: ast.Call, symbol: str, scopes: FileScopes) -> dict[str, Any
 def _dict_fields(scopes: FileScopes, node: ast.expr) -> dict[str, Any]:
     if isinstance(node, ast.Constant) and node.value is None:
         node = ast.Dict(keys=[], values=[])  # `params=None` sends nothing
-    return _described(dict_contents(scopes, node))
-
-
-def _described(contents: DictContents) -> dict[str, Any]:
+    contents = dict_contents(scopes, node)
     return {
         "payload": {key: _literal_or_placeholder(value) for key, value in contents.items.items()},
         "maybe": sorted(contents.maybe),
@@ -943,115 +938,6 @@ def _may_miss_required(probe: dict[str, Any], spec: ChangeSpec) -> bool:
     return bool({*required, *delta.added_required_request_params} & {*probe["maybe_keys"]})
 
 
-def _body_keys(probe: dict[str, Any]) -> set[str] | None:
-    """Request-body keys a probed call sends, or None if they cannot be known exactly."""
-    if probe["kind"] != "callable" or probe.get("is_ctor") or probe["has_unresolved"]:
-        return None
-    if probe.get("maybe_keys"):
-        return None
-    if probe["params_keys"] is not None:
-        return set(probe["params_keys"])
-    return {k for k in probe["kwarg_names"] if k not in _SDK_TRANSPORT_KWARGS}
-
-
-def _same_value(sent: Any, literal: Any) -> bool:
-    """Whether a literal in the code is sent as this value. Forms and metadata send text."""
-    if isinstance(sent, dict) and isinstance(literal, dict):
-        return sent.keys() == literal.keys() and all(_same_value(sent[k], literal[k]) for k in sent)
-    if isinstance(sent, list) and isinstance(literal, list | tuple):
-        return len(sent) == len(literal) and all(map(_same_value, sent, literal))
-    if isinstance(sent, bool) or isinstance(literal, bool):
-        return str(sent).lower() == str(literal).lower()
-    return sent == literal or str(sent) == str(literal)
-
-
-def _may_have_sent(call: dict[str, Any], body: dict[str, Any]) -> bool:
-    """False only if a call certainly sends something other than this body."""
-    if call.get("is_ctor") or call["kind"] != "callable":
-        return False
-    fixed = set(call["explicit"]) if call["has_unresolved"] else set(call["payload"])
-    for key in fixed - _SDK_TRANSPORT_KWARGS - set(call["maybe_keys"]):
-        value, is_literal = call["payload"][key]
-        if key in body:
-            if is_literal and not _same_value(body[key], value):
-                return False
-        elif is_literal and value not in (None, [], {}):  # the SDKs leave out empty values
-            return False
-    unknown_keys = call["has_unresolved"] or "extra_body" in call["payload"]
-    return unknown_keys or body.keys() <= call["payload"].keys()
-
-
-def _linked_call_id(
-    body: dict[str, Any], probes: list[dict[str, Any]], unplanned: list[dict[str, Any]]
-) -> str | None:
-    """The one planned call that this recorded body can only have come from, if there is one.
-
-    Same top-level keys, and the same value wherever the call passes a literal. If any other call,
-    planned or not, could have sent it too, the link is ambiguous and not made.
-    """
-    owners = set()
-    for probe in probes:
-        keys = _body_keys(probe)
-        if keys is None or keys != set(body):
-            continue
-        literals = {k: v for k, (v, is_lit) in probe["payload"].items() if is_lit and k in keys}
-        if all(_same_value(body[k], v) for k, v in literals.items()):
-            owners.add(probe["planned_id"])
-    if len(owners) != 1 or any(_may_have_sent(call, body) for call in unplanned):
-        return None
-    owner = owners.pop()
-    others = (p for p in probes if p["planned_id"] != owner and "explicit" in p)
-    return None if any(_may_have_sent(other, body) for other in others) else owner
-
-
-def _unplanned_senders(
-    repo: Path, spec: ChangeSpec, files: dict[str, FileScopes], planned: set[ast.AST | None]
-) -> list[dict[str, Any]]:
-    """Every call outside the plan, tests included, that may reach the spec's endpoint."""
-    delta = spec.contract_schema_delta
-    if delta is None or not delta.path or not delta.path.strip("/"):
-        return []
-    anything = {"kind": "callable", "payload": {}, "maybe_keys": [], "explicit": []}
-    found: list[dict[str, Any]] = []
-    for rel in python_files(repo):
-        scopes = files.get(rel)
-        if scopes is None:
-            tree = parse(repo / rel)
-            if tree is None:
-                if spec.sdk_package.encode() in (repo / rel).read_bytes():
-                    found.append({**anything, "has_unresolved": True})
-                continue
-            scopes = FileScopes(tree, frozenset(_CLIENT_CTORS))
-        for node, raw_body in possible_senders(scopes, spec.sdk_package, delta.path):
-            if node in planned:
-                continue
-            if raw_body is not None:
-                call = {**anything, "has_unresolved": False}
-                _add_fields(call, _described(raw_body))
-            elif isinstance(node, ast.Call):
-                call = _call_data(node, "", scopes)
-                for argument in call["positional"]:
-                    if not argument["value"][1] or isinstance(argument["value"][0], dict):
-                        _add_fields(call, argument["dict"])
-            else:
-                call = {**anything, "has_unresolved": True}
-            found.append(call)
-    return found
-
-
-def _recording_decides_coverage(
-    rec_checks: list[ContractCheck], call_id: str, *, complete: bool = True
-) -> bool | None:
-    """True/False if recordings linked to this call passed/failed; None if none are linked.
-
-    If the recorder did not finish (`complete=False`) its recordings can fail a call, never cover it.
-    """
-    linked = [c for c in rec_checks if c.call_id == call_id]
-    if not all(c.ok for c in linked):
-        return False
-    return True if linked and complete else None
-
-
 def _is_spec_endpoint(entry: dict[str, Any], spec: ChangeSpec) -> bool:
     """Same host, method and whole path. `{id}` in a spec path stands for one path segment."""
     delta = spec.contract_schema_delta
@@ -1072,13 +958,10 @@ def _is_spec_endpoint(entry: dict[str, Any], spec: ChangeSpec) -> bool:
 def _validate_recorded_requests(
     recorded: list[dict[str, Any]],
     spec: ChangeSpec,
-    probes: list[dict[str, Any]] | None = None,
-    unplanned: list[dict[str, Any]] | None = None,
 ) -> list[ContractCheck]:
-    """Validate recordings. One is attributed to a planned call only if it links to it uniquely.
+    """Validate recordings of the spec's endpoint, each under its own ID `recorded_http:<n>`.
 
-    A recording that cannot be linked is kept as extra evidence under `recorded_http:<n>`; it
-    never covers a call. Every failed recording is a failed check, linked or not.
+    A bad recording is a failed check, so it blocks. A good one never covers a planned call.
     """
     delta = spec.contract_schema_delta
     if not recorded or delta is None:
@@ -1099,8 +982,6 @@ def _validate_recorded_requests(
                     ContractCheck(call_id=cid, method="recorded_http", ok=False, detail=detail)
                 )
                 continue
-        if isinstance(body, dict):
-            cid = _linked_call_id(body, probes or [], unplanned or []) or cid
         if not isinstance(body, dict):
             checks.append(
                 ContractCheck(
@@ -1189,7 +1070,6 @@ def run_l3(
     patched_repo: Path,
     target_python: Path,
     recorded_requests: list[dict[str, Any]] | None = None,
-    recordings_complete: bool = True,
     sandbox_live_runner: Callable[[ChangeSpec, Path], list[ContractCheck]] | None = None,
 ) -> L3Result:
     """
@@ -1264,10 +1144,7 @@ def run_l3(
             _name_positional_arguments(probe, row.get("positional_names", []))
 
     recorded = list(recorded_requests or [])
-    planned_nodes = {occ.node for occ in matched.values()}
-    unplanned = _unplanned_senders(patched_repo, spec, files, planned_nodes) if recorded else []
-    rec_checks = _validate_recorded_requests(recorded, spec, probes, unplanned)
-    checks.extend(rec_checks)
+    checks += _validate_recorded_requests(recorded, spec)
 
     for probe in probes:
         key, cid = probe["call_id"], probe["planned_id"]
@@ -1318,24 +1195,16 @@ def run_l3(
         # Coverage rule (Section 6.5 step 5):
         # - Every check that ran for cid must pass.
         # - If **kwargs (has_var_kw) is present, VAR_KEYWORD bind alone never counts:
-        #   require typed_dict_params==True or openapi_request==True or recorded_http==True.
-        recording_ok = _recording_decides_coverage(
-            rec_checks, cid, complete=recordings_complete
-        )
+        #   require typed_dict_params==True or openapi_request==True.
         call_failed = (
             not sig_ok
             or (td_ok is False)
             or (schema_check is not None and not schema_check.ok)
             or probe["has_unresolved"]
             or _may_miss_required(probe, spec)
-            or recording_ok is False
         )
         if row["has_var_kw"]:
-            non_trivial_ok = (
-                (td_ok is True)
-                or (schema_check is not None and schema_check.ok)
-                or recording_ok is True
-            )
+            non_trivial_ok = (td_ok is True) or (schema_check is not None and schema_check.ok)
         else:
             non_trivial_ok = sig_ok or (td_ok is True) or (schema_check is not None and schema_check.ok)
 

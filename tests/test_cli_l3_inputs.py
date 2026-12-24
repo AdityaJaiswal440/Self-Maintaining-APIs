@@ -117,30 +117,29 @@ def test_the_recorder_runs_on_the_patched_repo_and_l3_gets_what_it_saw(
     assert outcome.report["verdict"] == "PASS"
 
 
+@pytest.mark.parametrize("warnings", [[], ["the recorder crashed"]])
 def test_a_bad_recording_blocks_the_pull_request(
+    warnings: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stripe_py: Path,  # noqa: F811
 ) -> None:
-    outcome = full_verify(tmp_path, monkeypatch, stripe_py, INVOICE, lambda *a: ([BAD], []))
+    outcome = full_verify(tmp_path, monkeypatch, stripe_py, INVOICE, lambda *a: ([BAD], warnings))
     assert outcome.report["verdict"] == "FAIL_CLOSED"
     assert (outcome.run_dir / "issue_body.md").exists()
     assert not (outcome.run_dir / "pr_body.md").exists()
 
 
 @pytest.mark.parametrize("warnings", [[], ["the recorder crashed"]])
-def test_l3_is_told_whether_the_recorder_finished(
+def test_recorder_warnings_are_kept(
     warnings: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stripe_py: Path,  # noqa: F811
 ) -> None:
-    told = []
-    real = cli.run_l3
-    monkeypatch.setattr(cli, "run_l3", lambda **kw: told.append(kw) or real(**kw))
     outcome = full_verify(tmp_path, monkeypatch, stripe_py, INVOICE, lambda *a: ([GOOD], warnings))
-    assert [kw["recordings_complete"] for kw in told] == [not warnings]
     assert outcome.l3["warnings"] == warnings
+    assert all(warning in outcome.output for warning in warnings)
 
 
 def test_the_eval_hook_decides_the_verdict_of_a_model_swap(
