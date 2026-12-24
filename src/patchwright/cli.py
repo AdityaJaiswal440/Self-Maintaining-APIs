@@ -286,12 +286,17 @@ def run(
                 )
                 raise typer.Exit(code=1)
 
+            eval_hook = eval_hook_for(spec)
+            is_draft = eval_hook.status == "UNVERIFIED"
+            draft_note = " Draft PR only: behaviour is unverified." if is_draft else ""
             pr_md = render_pr_body(
                 spec=spec,
                 plan=plan,
                 run_id=orch.run_id,
                 idem_key=idem,
                 detected_version=detected_ver,
+                is_draft=is_draft,
+                eval_status=eval_hook.status,
                 l1_ruff_status="✅ 0",
                 l1_types_status="⚪ skipped (pass --full-verify for dual-venv pyright + L2 + L3)",
                 l1_legacy_status="✅ 0",
@@ -300,9 +305,12 @@ def run(
             orch.write_artifact("pr_body.md", pr_md)
             orch.emit_report(
                 status="DRY_RUN_L1_VERIFIED",
-                summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files).",
+                summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files)."
+                + draft_note,
             )
             typer.echo(f"Dry-run complete ({orch.run_id}): artifacts at {orch.run_dir}")
+            if draft_note:
+                typer.echo(draft_note.strip())
             return
 
         # Full L1 -> L2 -> L3 verification path
