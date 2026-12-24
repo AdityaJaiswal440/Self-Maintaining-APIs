@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -779,6 +780,25 @@ def _response_checks(
     ]
 
 
+def _metadata_as_sent(metadata: Any, props: Any) -> Any:
+    """Stripe sends metadata as text: a plain number in a text field arrives as a string.
+
+    Everything else (lists, dicts, None, booleans) is left as it is, for the schema to judge.
+    """
+    schema = props.get("metadata") if isinstance(props, dict) else None
+    if not isinstance(metadata, dict) or not isinstance(schema, dict):
+        return metadata
+    known, other = schema.get("properties") or {}, schema.get("additionalProperties")
+
+    def as_sent(key: Any, value: Any) -> Any:
+        field = known.get(key, other)
+        is_text = isinstance(field, dict) and field.get("type") == "string"
+        is_number = type(value) in (int, float) and math.isfinite(value)  # bool is not a number
+        return str(value) if is_text and is_number else value
+
+    return {key: as_sent(key, value) for key, value in metadata.items()}
+
+
 def _validate_payload_against_schema(
     call_id: str,
     payload: dict[str, tuple[Any, bool]],
@@ -820,7 +840,8 @@ def _validate_payload_against_schema(
     concrete_payload: dict[str, Any] = {}
     for k, (val, is_lit) in filtered.items():
         if is_lit:
-            concrete_payload[k] = val
+            is_metadata = k == "metadata" and spec.sdk_package == "stripe"
+            concrete_payload[k] = _metadata_as_sent(val, props) if is_metadata else val
         else:
             prop_schema = props.get(k) if isinstance(props, dict) else None
             concrete_payload[k] = _placeholder_for_schema(prop_schema)
