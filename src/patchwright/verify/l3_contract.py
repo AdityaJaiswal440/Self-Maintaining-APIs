@@ -16,7 +16,10 @@ import jsonschema
 from pydantic import Field
 
 from patchwright.patch.sync import _is_test_file
-from patchwright.recorder_plugin.patchwright_recorder import read_recorded_requests
+from patchwright.recorder_plugin.patchwright_recorder import (
+    read_recorded_requests,
+    started_marker,
+)
 from patchwright.schemas import (
     CallSiteEvidence,
     ChangeSpec,
@@ -69,6 +72,18 @@ _SDK_TRANSPORT_KWARGS = frozenset({
 })
 
 _ISO_PIN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\.[A-Za-z0-9_-]+)?$")
+
+
+# pytest: all passed, some tests failed, no tests collected. Anything else did not finish.
+_NORMAL_PYTEST_EXITS = frozenset({0, 1, 5})
+
+
+class RecorderError(Exception):
+    """The HTTP recorder did not run properly. `requests` is what it saw before that."""
+
+    def __init__(self, message: str, requests: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.requests = requests
 
 
 class L3Result(Strict):
@@ -779,10 +794,17 @@ def _linked_call_id(body: dict[str, Any], probes: list[dict[str, Any]]) -> str |
     return owners.pop() if len(owners) == 1 else None
 
 
-def _recording_decides_coverage(rec_checks: list[ContractCheck], call_id: str) -> bool | None:
-    """True/False if recordings linked to this call passed/failed; None if none are linked."""
+def _recording_decides_coverage(
+    rec_checks: list[ContractCheck], call_id: str, *, complete: bool = True
+) -> bool | None:
+    """True/False if recordings linked to this call passed/failed; None if none are linked.
+
+    If the recorder did not finish (`complete=False`) its recordings can fail a call, never cover it.
+    """
     linked = [c for c in rec_checks if c.call_id == call_id]
-    return all(c.ok for c in linked) if linked else None
+    if not all(c.ok for c in linked):
+        return False
+    return True if linked and complete else None
 
 
 def _validate_recorded_requests(
@@ -848,18 +870,22 @@ def run_recorded_http_in_sandbox(
     target_sandbox_venv: Path,
     run_dir: Path,
 ) -> list[dict[str, Any]]:
-    """Run pytest inside the networkless Docker sandbox with patchwright_recorder active."""
+    """Run pytest inside the networkless Docker sandbox with patchwright_recorder active.
+
+    Raises RecorderError if the plugin never started or pytest did not finish normally.
+    """
     image = docker_sandbox.find_image()
     rec_plugin_dir = Path(__file__).resolve().parents[1] / "recorder_plugin"
     rec_out_dir = run_dir / "l3_recorder"
     rec_out_dir.mkdir(parents=True, exist_ok=True)
     rec_out_dir.chmod(0o777)
     host_jsonl = rec_out_dir / "recorded_http.jsonl"
-    if host_jsonl.exists():
-        host_jsonl.unlink()
+    marker = started_marker(host_jsonl)
+    host_jsonl.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=run_dir) as tmp:
         log_dir = Path(tmp)
-        docker_sandbox.run_tests(
+        execution = docker_sandbox.run_tests(
             "l3_recorded_http",
             image,
             patched_repo,
@@ -877,7 +903,14 @@ def run_recorded_http_in_sandbox(
             },
             extra_pytest_args=["-p", "patchwright_recorder"],
         )
-    return read_recorded_requests(host_jsonl)
+        output = " ".join(docker_sandbox.read_output(Path(execution.log_path)).split())[-300:]
+    requests = read_recorded_requests(host_jsonl)
+    if not marker.is_file():
+        raise RecorderError(f"the recorder plugin never started; pytest said: {output}", requests)
+    if execution.exit_code not in _NORMAL_PYTEST_EXITS:
+        reason = f"pytest stopped abnormally (exit code {execution.exit_code})"
+        raise RecorderError(f"{reason}; pytest said: {output}", requests)
+    return requests
 
 
 def run_l3(
@@ -887,6 +920,7 @@ def run_l3(
     patched_repo: Path,
     target_python: Path,
     recorded_requests: list[dict[str, Any]] | None = None,
+    recordings_complete: bool = True,
     sandbox_live_runner: Callable[[ChangeSpec, Path], list[ContractCheck]] | None = None,
 ) -> L3Result:
     """
@@ -1009,7 +1043,9 @@ def run_l3(
         # - Every check that ran for cid must pass.
         # - If **kwargs (has_var_kw) is present, VAR_KEYWORD bind alone never counts:
         #   require typed_dict_params==True or openapi_request==True or recorded_http==True.
-        recording_ok = _recording_decides_coverage(rec_checks, cid)
+        recording_ok = _recording_decides_coverage(
+            rec_checks, cid, complete=recordings_complete
+        )
         call_failed = (
             not sig_ok
             or (td_ok is False)

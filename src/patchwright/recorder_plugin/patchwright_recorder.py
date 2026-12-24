@@ -84,6 +84,11 @@ def _record_entry(out_path: str, entry: dict[str, Any]) -> None:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
+def started_marker(jsonl_path: Path) -> Path:
+    """File the plugin writes once its hooks are active. Without it, "no traffic" means nothing."""
+    return jsonl_path.with_name(jsonl_path.name + ".started")
+
+
 def read_recorded_requests(jsonl_path: Path) -> list[dict[str, Any]]:
     """Read recorded HTTP entries emitted by patchwright_recorder."""
     if not jsonl_path.is_file():
@@ -182,6 +187,9 @@ def pytest_configure(config: Any) -> None:
         pass
 
     config._patchwright_recorder_restores = restore_callbacks
+    marker = started_marker(Path(out_path))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("started\n", encoding="utf-8")
 
 
 def pytest_unconfigure(config: Any) -> None:

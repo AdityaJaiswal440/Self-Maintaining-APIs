@@ -39,6 +39,7 @@ from patchwright.verify.env_prep import EnvPrepError, prepare_environments
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
 from patchwright.verify.l2 import run_l2
 from patchwright.verify.l3_contract import (
+    RecorderError,
     build_verification_report,
     leftover_checks,
     run_l3,
@@ -370,6 +371,7 @@ def run(
             patched_repo=wt,
             target_python=envs.target_python,
             recorded_requests=recorded,
+            recordings_complete=not recorder_warnings,
         )
         if recorder_warnings:
             l3_res = l3_res.model_copy(
@@ -453,14 +455,17 @@ def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
 def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
     """Record the HTTP the patched repo's tests send, in the L2 target sandbox venv.
 
-    Returns (requests, warnings). If the recorder cannot run, no requests come back, so it can
-    never count as coverage, and the reason is returned as a warning. No traffic is not a warning.
+    Returns (requests, warnings). Any recorder failure is a warning, and with a warning the
+    requests never count as coverage. Requests seen before a crash are still returned, because a
+    bad one must block. A healthy run without tests or without traffic is not a warning.
     """
     venv = run_dir / "target-sandbox-venv"
     if not venv.is_dir():
         return [], [f"HTTP recorder skipped: target sandbox venv not found at {venv}"]
     try:
         return run_recorded_http_in_sandbox(patched_repo, venv, run_dir), []
+    except RecorderError as exc:
+        return exc.requests, [f"HTTP recorder did not run properly, so it covers no call: {exc}"]
     except Exception as exc:  # noqa: BLE001 - any recorder failure becomes a warning, never a pass
         return [], [f"HTTP recorder failed, so no recorded-traffic evidence was used: {exc}"]
 
