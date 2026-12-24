@@ -7,14 +7,17 @@ import os
 from functools import wraps
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 _TARGET_HOSTS = ("api.openai.com", "api.stripe.com")
 _SECRET_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
 
 
 def _is_target_url(url: str) -> bool:
-    return any(host in url for host in _TARGET_HOSTS)
+    try:
+        return urlsplit(url).hostname in _TARGET_HOSTS
+    except ValueError:
+        return False
 
 
 def _scrub_headers(headers: dict[str, Any] | None) -> dict[str, str]:

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import jsonschema
 from pydantic import Field
@@ -71,6 +72,8 @@ _SDK_TRANSPORT_KWARGS = frozenset({
     "timeout",
     "options",
 })
+
+_API_HOSTS = {"openai": "api.openai.com", "stripe": "api.stripe.com"}
 
 _ISO_PIN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\.[A-Za-z0-9_-]+)?$")
 
@@ -808,6 +811,23 @@ def _recording_decides_coverage(
     return True if linked and complete else None
 
 
+def _is_spec_endpoint(entry: dict[str, Any], spec: ChangeSpec) -> bool:
+    """Same host, method and whole path. `{id}` in a spec path stands for one path segment."""
+    delta = spec.contract_schema_delta
+    if delta is None or not delta.path or not delta.http_method:
+        return False
+    try:
+        url = urlsplit(str(entry.get("url", "")))
+    except ValueError:
+        return False
+    parts = re.split(r"\{[^{}]*\}", delta.path)
+    return (
+        url.hostname == _API_HOSTS.get(spec.sdk_package, "")
+        and str(entry.get("method", "")).upper() == delta.http_method.upper()
+        and re.fullmatch("[^/]+".join(re.escape(part) for part in parts), url.path) is not None
+    )
+
+
 def _validate_recorded_requests(
     recorded: list[dict[str, Any]],
     spec: ChangeSpec,
@@ -823,12 +843,9 @@ def _validate_recorded_requests(
         return []
     checks: list[ContractCheck] = []
     for idx, entry in enumerate(recorded):
-        url = str(entry.get("url", ""))
+        if not _is_spec_endpoint(entry, spec):
+            continue
         method = str(entry.get("method", "")).upper()
-        if delta.path and delta.path not in url:
-            continue
-        if delta.http_method and delta.http_method.upper() != method:
-            continue
         body = entry.get("body")
         cid = f"recorded_http:{idx}"
         if isinstance(body, dict) and entry.get("encoding") == "form":
