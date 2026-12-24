@@ -53,6 +53,14 @@ def _decode_body(body: Any, content_type: str = "") -> Any:
     return {"_raw": stripped}
 
 
+def _body_encoding(body: Any, content_type: str = "") -> str:
+    """"json" if the body was sent as JSON, else "form" (where every value is text)."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    looks_like_json = isinstance(body, str) and body.lstrip().startswith("{")
+    return "json" if looks_like_json or "json" in content_type.lower() else "form"
+
+
 def _canned_payload_for(url: str) -> dict[str, Any]:
     if "api.openai.com" in url:
         return {
@@ -136,6 +144,9 @@ def pytest_configure(config: Any) -> None:
                         "url": str(url),
                         "headers": _scrub_headers(headers if isinstance(headers, dict) else {}),
                         "body": body_obj,
+                        "encoding": "json"
+                        if kwargs.get("json") is not None
+                        else _body_encoding(kwargs.get("data"), ct),
                     },
                 )
                 resp = requests.Response()
@@ -172,6 +183,9 @@ def pytest_configure(config: Any) -> None:
                         "url": url_str,
                         "headers": _scrub_headers(hdrs),
                         "body": body_obj,
+                        "encoding": _body_encoding(
+                            request.content, str(hdrs.get("content-type", ""))
+                        ),
                     },
                 )
                 return httpx.Response(

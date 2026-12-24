@@ -38,6 +38,7 @@ from patchwright.schemas import (
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_forms import FormError, decode_form
 from patchwright.verify.l3_leftovers import find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_scopes import FileScopes
@@ -830,6 +831,15 @@ def _validate_recorded_requests(
             continue
         body = entry.get("body")
         cid = f"recorded_http:{idx}"
+        if isinstance(body, dict) and entry.get("encoding") == "form":
+            try:
+                body = decode_form(body, delta.request_body_schema or {})
+            except FormError as exc:
+                detail = f"Recorded form data cannot be decoded: {exc}"
+                checks.append(
+                    ContractCheck(call_id=cid, method="recorded_http", ok=False, detail=detail)
+                )
+                continue
         if isinstance(body, dict):
             cid = _linked_call_id(body, probes or []) or cid
         if not isinstance(body, dict):
