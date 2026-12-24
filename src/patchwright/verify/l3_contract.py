@@ -41,7 +41,8 @@ from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
 from patchwright.verify.l3_arguments import DictContents, dict_contents
 from patchwright.verify.l3_forms import FormError, decode_form
-from patchwright.verify.l3_leftovers import find_leftovers
+from patchwright.verify.l3_global_key import key_dependents, removed_global_keys
+from patchwright.verify.l3_leftovers import Leftover, find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_scopes import FileScopes
 from patchwright.verify.l3_senders import possible_senders
@@ -685,10 +686,17 @@ def leftover_checks(
     patched_repo: Path,
     files: dict[str, FileScopes] | None = None,
     matched: dict[str, Occurrence] | None = None,
+    *,
+    plan: PatchPlan,
 ) -> list[ContractCheck]:
-    """Failed checks for old usage covered by the spec that the plan did not migrate."""
+    """Failed checks for old usage covered by the spec that the plan did not migrate, and for
+    calls that need a module-level API key the plan removes."""
     files = _load_source_files(patched_repo) if files is None else files
     planned = {occ.node for occ in (matched or {}).values() if occ.node}
+    found = {(item.file, item.line): item for item in find_leftovers(files, spec, planned)}
+    for rel, node, reason in key_dependents(files, removed_global_keys(spec, plan)):
+        line, code = getattr(node, "lineno", 1), " ".join(ast.unparse(node).split())[:100]
+        found.setdefault((rel, line), Leftover(rel, line, f"{reason}: `{code}`"))
     checks = [
         ContractCheck(
             call_id=f"leftover:{item.file}:{item.line}",
@@ -696,7 +704,7 @@ def leftover_checks(
             ok=False,
             detail=f"Old usage outside the plan: {item.detail}",
         )
-        for item in find_leftovers(files, spec, planned)
+        for item in sorted(found.values())
     ]
     for rel in python_files(patched_repo):
         if rel in files or _is_test_file(rel) or Path(rel).name == "conftest.py":
@@ -1065,7 +1073,7 @@ def run_l3(
     files = _load_source_files(patched_repo)
     probes, pin_checks, missing, matched = _collect_patched_probes(patched_repo, spec, plan, files)
     checks: list[ContractCheck] = _response_checks(spec, matched, files)
-    checks += leftover_checks(spec, patched_repo, files, matched)
+    checks += leftover_checks(spec, patched_repo, files, matched, plan=plan)
     uncovered: list[str] = [c.call_id for c in checks]
     warnings: list[str] = []
 

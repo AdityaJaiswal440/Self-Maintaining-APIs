@@ -338,7 +338,7 @@ def run(
         if not l1_res.ok:
             orch.abort_fail_closed("L1 static check failed")
             # L3 never runs now, so say here where old usage outside the plan is still left.
-            if leftovers := leftover_checks(spec, wt):
+            if leftovers := leftover_checks(spec, wt, plan=plan):
                 orch.transition(PipelineState.GUIDED_ISSUE, reason="l1_failed_with_old_usage_left")
                 issue_md = render_guided_issue_body(
                     spec=spec,
