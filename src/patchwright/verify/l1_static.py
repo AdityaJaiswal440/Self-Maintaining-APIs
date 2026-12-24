@@ -63,6 +63,11 @@ class L1Result(Strict):
     def ok(self) -> bool:
         return self.ruff.ok and self.types.ok and self.legacy_symbols.ok
 
+    def failures(self) -> str:
+        """What each failed checker reported, as Markdown."""
+        failed = [r for r in (self.ruff, self.types, self.legacy_symbols) if not r.ok]
+        return "\n\n".join(f"**{r.tool}**\n\n```text\n{r.summary}\n```" for r in failed)
+
 
 class Finding(NamedTuple):
     file: str  # relative to the repo root

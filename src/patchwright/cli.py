@@ -335,8 +335,9 @@ def run(
             reason="full_l1_complete",
             metadata={"ok": l1_res.ok},
         )
+        orch.write_artifact("l1_result.json", l1_res.model_dump(mode="json"))
         if not l1_res.ok:
-            orch.abort_fail_closed("L1 static check failed")
+            orch.abort_fail_closed("L1 static check failed", details=l1_res.failures())
             # L3 never runs now, so say here where old usage outside the plan is still left.
             if leftovers := leftover_checks(spec, wt, plan=plan):
                 orch.transition(PipelineState.GUIDED_ISSUE, reason="l1_failed_with_old_usage_left")
