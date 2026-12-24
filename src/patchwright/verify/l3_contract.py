@@ -39,6 +39,7 @@ from patchwright.schemas import (
 from patchwright.verify import docker_sandbox
 from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
+from patchwright.verify.l3_arguments import dict_contents
 from patchwright.verify.l3_forms import FormError, decode_form
 from patchwright.verify.l3_leftovers import find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
@@ -251,7 +252,7 @@ def main() -> None:
         kind = item["kind"]
         symbol = item["symbol"]
         kw_names = item.get("kwarg_names", [])
-        pos_count = int(item.get("positional_count", 0))
+        positional = item.get("positional", [])
         params_keys = item.get("params_keys")
 
         if kind == "attribute_exists":
@@ -269,7 +270,12 @@ def main() -> None:
             results.append({"call_id": cid, "sig_ok": False, "sig_detail": f"Import/signature failure for {symbol}: {exc}", "has_var_kw": False, "td_ok": None, "td_detail": ""})
             continue
 
-        pos_args = [None] * (pos_count + (1 if needs_self else 0))
+        pos_args = [None] * (len(positional) + (1 if needs_self else 0))
+        in_order = [p for p in sig.parameters.values() if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        pos_names = [p.name for p in in_order[1 if needs_self else 0:]][: len(positional)]
+        for name, argument in zip(pos_names, positional):
+            if name == "params":
+                params_keys = argument["dict_keys"]
         kw_dict = {k: None for k in kw_names}
         try:
             sig.bind(*pos_args, **kw_dict)
@@ -312,6 +318,7 @@ def main() -> None:
             "has_var_kw": has_var_kw,
             "td_ok": td_ok,
             "td_detail": td_detail,
+            "positional_names": pos_names,
         })
     print(json.dumps(results))
 
@@ -358,49 +365,6 @@ def _placeholder_for_schema(prop_schema: dict[str, Any] | None) -> Any:
     if isinstance(enum, list) and enum:
         return enum[0]
     return "placeholder"
-
-
-def _extract_dict_kv(
-    expr: ast.AST,
-    assignments: dict[str, list[tuple[int, ast.expr]]],
-    before_line: int,
-    *,
-    depth: int = 0,
-    visited: frozenset[str] = frozenset(),
-) -> tuple[dict[str, tuple[Any, bool]], bool]:
-    if isinstance(expr, ast.Dict):
-        out: dict[str, tuple[Any, bool]] = {}
-        resolved = True
-        for k, v in zip(expr.keys, expr.values, strict=False):
-            if k is None:
-                sub, ok = _extract_dict_kv(v, assignments, before_line, depth=depth, visited=visited)
-                out.update(sub)
-                resolved = resolved and ok
-            elif isinstance(k, ast.Constant) and isinstance(k.value, str):
-                out[k.value] = _literal_or_placeholder(v)
-            else:
-                resolved = False
-        return out, resolved
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
-        out = {kw.arg: _literal_or_placeholder(kw.value) for kw in expr.keywords if kw.arg}
-        ok = not expr.args and not any(kw.arg is None for kw in expr.keywords)
-        return out, ok
-    if isinstance(expr, ast.Name) and depth < 3 and expr.id not in visited:
-        cands = [(ln, val) for ln, val in assignments.get(expr.id, []) if ln <= before_line]
-        if cands:
-            ln, val_expr = cands[-1]
-            return _extract_dict_kv(val_expr, assignments, ln, depth=depth + 1, visited=visited | {expr.id})
-    return {}, False
-
-
-def _collect_assignments(tree: ast.Module) -> dict[str, list[tuple[int, ast.expr]]]:
-    assignments: dict[str, list[tuple[int, ast.expr]]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assignments.setdefault(target.id, []).append((node.lineno, node.value))
-    return assignments
 
 
 def _resolve_post_symbol(node: ast.Call, scopes: FileScopes) -> str | None:
@@ -467,42 +431,79 @@ def _expected_form(site: CallSiteEvidence, spec: ChangeSpec) -> Callable[[Occurr
     return lambda occ: occ.kind == "call" and _same_symbol(occ.symbol, new_symbol)
 
 
-def _call_data(
-    node: ast.Call, symbol: str, assignments: dict[str, list[tuple[int, ast.expr]]]
-) -> dict[str, Any]:
+def _call_data(node: ast.Call, symbol: str, scopes: FileScopes) -> dict[str, Any]:
     """Everything the L3 checks need to know about one post-patch call."""
-    kw_names: list[str] = []
-    payload: dict[str, tuple[Any, bool]] = {}
-    has_unresolved = False
-    params_keys: list[str] | None = None
-    for kw in node.keywords:
-        if kw.arg is None:
-            dyn_map, dyn_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
-            kw_names.extend(dyn_map.keys())
-            payload.update(dyn_map)
-            has_unresolved = has_unresolved or not dyn_ok
-        else:
-            kw_names.append(kw.arg)
-            if kw.arg == "params" and isinstance(kw.value, ast.Dict):
-                p_map, p_ok = _extract_dict_kv(kw.value, assignments, node.lineno)
-                params_keys = sorted(p_map.keys())
-                payload.update(p_map)
-                has_unresolved = has_unresolved or not p_ok
-            else:
-                payload[kw.arg] = _literal_or_placeholder(kw.value)
-    is_ctor = symbol.endswith(".__init__")
-    return {
+    data: dict[str, Any] = {
         "kind": "callable",
         "symbol": symbol,
-        "kwarg_names": kw_names,
-        "positional_count": len(node.args),
-        "params_keys": params_keys,
-        "payload": payload,
-        "has_unresolved": has_unresolved,
-        "is_ctor": is_ctor,
+        "kwarg_names": [],
+        "positional": [],
+        "params_keys": None,
+        "payload": {},
+        "maybe_keys": [],
+        "has_unresolved": any(isinstance(arg, ast.Starred) for arg in node.args),
+        "is_ctor": symbol.endswith(".__init__"),
         "has_stripe_version": any(kw.arg == "stripe_version" for kw in node.keywords),
         "is_pin_ctor": False,
     }
+    for arg in node.args:
+        # Which parameter this is only becomes known from the signature in the target-venv.
+        data["positional"].append(
+            {"value": _literal_or_placeholder(arg), "dict": _dict_fields(scopes, arg)}
+        )
+    for kw in node.keywords:
+        if kw.arg is None:
+            fields = _dict_fields(scopes, kw.value)
+            data["kwarg_names"] += fields["payload"]
+            _add_fields(data, fields)
+            continue
+        data["kwarg_names"].append(kw.arg)
+        if kw.arg == "params":
+            _add_params(data, _dict_fields(scopes, kw.value))
+        else:
+            data["payload"][kw.arg] = _literal_or_placeholder(kw.value)
+    return data
+
+
+def _dict_fields(scopes: FileScopes, node: ast.expr) -> dict[str, Any]:
+    if isinstance(node, ast.Constant) and node.value is None:
+        node = ast.Dict(keys=[], values=[])  # `params=None` sends nothing
+    contents = dict_contents(scopes, node)
+    return {
+        "payload": {key: _literal_or_placeholder(value) for key, value in contents.items.items()},
+        "maybe": sorted(contents.maybe),
+        "complete": contents.complete,
+    }
+
+
+def _add_fields(data: dict[str, Any], fields: dict[str, Any]) -> None:
+    data["payload"].update(fields["payload"])
+    data["maybe_keys"] += fields["maybe"]
+    data["has_unresolved"] = data["has_unresolved"] or not fields["complete"]
+
+
+def _add_params(data: dict[str, Any], fields: dict[str, Any]) -> None:
+    data["params_keys"] = sorted(fields["payload"])
+    _add_fields(data, fields)
+
+
+def _probe_input(probe: dict[str, Any]) -> dict[str, Any]:
+    """The part of a probe that the script in the target-venv needs."""
+    keys = ("call_id", "kind", "symbol", "kwarg_names", "params_keys")
+    positional = [{"dict_keys": sorted(arg["dict"]["payload"])} for arg in probe["positional"]]
+    return {**{key: probe[key] for key in keys}, "positional": positional}
+
+
+def _name_positional_arguments(probe: dict[str, Any], names: list[str]) -> None:
+    """Add positional arguments to the payload under the parameter names the SDK gives them."""
+    for index, argument in enumerate(probe.get("positional", [])):
+        name = names[index] if index < len(names) else ""
+        if name == "params":
+            _add_params(probe, argument["dict"])
+        elif name:
+            probe["payload"][name] = argument["value"]
+        else:
+            probe["has_unresolved"] = True
 
 
 def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> list[Occurrence]:
@@ -513,7 +514,6 @@ def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> li
         r.match_symbol.lower() for r in rules if r.kind == RuleKind.REPLACE_API_VERSION_PIN
     }
     tree = scopes.tree
-    assignments = _collect_assignments(tree)
     found: list[Occurrence] = []
 
     def add(node: ast.AST, kind: str, symbol: str, data: Any) -> None:
@@ -526,7 +526,7 @@ def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> li
             "kind": "attribute_exists",
             "symbol": symbol,
             "kwarg_names": [],
-            "positional_count": 0,
+            "positional": [],
             "params_keys": None,
             "payload": {},
             "has_unresolved": False,
@@ -567,7 +567,7 @@ def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> li
         elif isinstance(node, ast.Call):
             symbol = _resolve_post_symbol(node, scopes)
             if symbol:
-                add(node, "call", symbol, _call_data(node, symbol, assignments))
+                add(node, "call", symbol, _call_data(node, symbol, scopes))
     return found
 
 
@@ -792,9 +792,20 @@ def _validate_payload_against_schema(
         )
 
 
+def _may_miss_required(probe: dict[str, Any], spec: ChangeSpec) -> bool:
+    """A required key that is only set on some paths is missing on the others."""
+    delta = spec.contract_schema_delta
+    if delta is None:
+        return False
+    required = (delta.request_body_schema or {}).get("required", [])
+    return bool({*required, *delta.added_required_request_params} & {*probe["maybe_keys"]})
+
+
 def _body_keys(probe: dict[str, Any]) -> set[str] | None:
     """Request-body keys a probed call sends, or None if they cannot be known exactly."""
     if probe["kind"] != "callable" or probe.get("is_ctor") or probe["has_unresolved"]:
+        return None
+    if probe.get("maybe_keys"):
         return None
     if probe["params_keys"] is not None:
         return set(probe["params_keys"])
@@ -1025,7 +1036,7 @@ def run_l3(
     if probes:
         proc = subprocess.run(
             [str(target_python), "-c", _PROBE_SCRIPT],
-            input=json.dumps(probes),
+            input=json.dumps([_probe_input(probe) for probe in probes]),
             capture_output=True,
             text=True,
             check=False,
@@ -1035,6 +1046,9 @@ def run_l3(
             raise RuntimeError(f"L3 target-venv probe failed: {proc.stderr.strip()}")
         for row in json.loads(proc.stdout):
             probe_results_by_id[row["call_id"]] = row
+        for probe in probes:
+            row = probe_results_by_id.get(probe["call_id"], {})
+            _name_positional_arguments(probe, row.get("positional_names", []))
 
     recorded = list(recorded_requests or [])
     rec_checks = _validate_recorded_requests(recorded, spec, probes)
@@ -1098,6 +1112,7 @@ def run_l3(
             or (td_ok is False)
             or (schema_check is not None and not schema_check.ok)
             or probe["has_unresolved"]
+            or _may_miss_required(probe, spec)
             or recording_ok is False
         )
         if row["has_var_kw"]:
