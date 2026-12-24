@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
+from patchwright.patch.sync import _is_test_file
 from patchwright.schemas.models import CodemodRule, RuleKind, Strict, ToolResult, ToolStatus
 
 SKIP_DIRS = {
@@ -233,6 +234,10 @@ def python_files(repo: Path) -> list[str]:
     return [file for file in repo_files(repo) if file.endswith(".py")]
 
 
+def is_test_code(file: str) -> bool:
+    return _is_test_file(file) or Path(file).name == "conftest.py"
+
+
 def parse(path: Path) -> ast.Module | None:
     try:
         return ast.parse(path.read_bytes())
@@ -421,9 +426,13 @@ def run_l1(
             types=error_result("pyright", message),
             legacy_symbols=legacy,
         )
-    typed_files = sorted(
-        {*changed, *direct_importers(base_repo, changed), *direct_importers(patched_repo, changed)}
-    )
+    affected = {
+        *changed,
+        *direct_importers(base_repo, changed),
+        *direct_importers(patched_repo, changed),
+    }
+    # Tests are not type-checked: L2 runs them, and mocks are rarely typed like the real SDK.
+    typed_files = sorted(file for file in affected if not is_test_code(file))
     types = check_types(base_repo, patched_repo, typed_files, base_python, target_python)
     return L1Result(
         ruff=check_ruff(base_repo, patched_repo, changed), types=types, legacy_symbols=legacy

@@ -17,7 +17,6 @@ import libcst as cst
 # The engine's own mock rewriter is reused so that both passes follow exactly the same rules.
 from patchwright.patch.sync import (
     _MOCK_ASSERTION_METHODS,
-    _is_test_file,
     _PairedTestSyncTransformer,
 )
 from patchwright.schemas.models import (
@@ -32,6 +31,7 @@ from patchwright.schemas.models import (
 from patchwright.verify.l1_static import (
     REMOVED_SYMBOL_KINDS,
     _is_mock_target_call,
+    is_test_code,
     parse,
     used_symbols,
 )
@@ -104,10 +104,6 @@ def repo_path(path: str) -> str | None:
     """Path relative to the repo, or None for the stdlib, the venv and anything outside it."""
     full = posixpath.normpath(posixpath.join("/work", path))
     return full.removeprefix("/work/") if full.startswith("/work/") else None
-
-
-def is_test_code(file: str) -> bool:
-    return _is_test_file(file) or Path(file).name == "conftest.py"
 
 
 def section_title(test_id: str) -> str:

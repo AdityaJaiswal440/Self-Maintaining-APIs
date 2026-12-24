@@ -85,7 +85,7 @@ def test_common_migrated_code_passes(
     assert result.ok, result
 
 
-@pytest.mark.parametrize("case_id", ["O05"])
+@pytest.mark.parametrize("case_id", ["O05", "O07"])
 def test_valid_dev_case_passes(
     case_id: str,
     tmp_path: Path,
@@ -118,3 +118,20 @@ def test_real_mistakes_still_fail(
     result = l1_after_migration(base, old_openai_py, openai_py, ("app.py", before, after))
     assert not result.types.ok
     assert rule in result.types.summary
+
+
+def test_type_check_skips_test_files_but_not_the_code_they_test(
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    """L2 runs the tests. Files that only import the changed module are still checked."""
+    mistake = "import app\n\napp.gone()\n"
+    base = app(tmp_path, PATTERNS["messages in a variable"] + "\n\ndef gone():\n    pass\n")
+    names = ("test_app.py", "app_test.py", "conftest.py", "tests/helper.py", "user.py")
+    for name in names:
+        (base / name).parent.mkdir(exist_ok=True)
+        (base / name).write_text(mistake, encoding="utf-8")
+    rename = ("app.py", "def gone():", "def renamed():")
+    result = l1_after_migration(base, old_openai_py, openai_py, rename)
+    assert {line.split(":")[0] for line in result.types.summary.splitlines()} == {"user.py"}
