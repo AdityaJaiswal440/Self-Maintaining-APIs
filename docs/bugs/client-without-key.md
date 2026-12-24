@@ -3,7 +3,8 @@
 **Where:** `_ClientAttrRewriter` and `apply_client_and_attr_rules()` in
 `src/patchwright/patch/tier_a_libcst/client_and_attr.py`
 
-**Status:** open in the patch engine. L3 catches some layouts but not all, see below.
+**Status:** open in the patch engine. L3 now catches it and fails closed, so no broken PR is
+opened, but a migration that could have worked ends as a Guided Issue.
 
 ## What goes wrong
 
@@ -92,15 +93,28 @@ The decision depends on the order of the lines in the file:
 
 ## What L3 does now
 
-Checked on `feature/l3-hardening`, with the call above the key each time:
+If the patch adds a client without the key, and the original non-test code sets that SDK's key
+anywhere, L3 fails closed. The added client is listed as `client:<file>:<line>`. Checked with
+`--full-verify`, for OpenAI and Stripe, with the call above the key each time:
 
-| Where the key is set | L3 |
-|---|---|
-| In the `__main__` block | Fails closed, listed as `client:<file>:<line>` |
-| At the top level, below the function | **PASS, although the file crashes when loaded** |
-| In `setup()`, below the function | **PASS, although the key is lost** |
+| Where the key is set | L1 | L2 | L3 before | L3 now |
+|---|---|---|---|---|
+| At the top level, below the function | Passes | OpenAI: fails only if a test imports the file. Stripe: passes | PASS | Fails closed |
+| In `setup()`, below the function | Fails, but only because the second client is an unused variable | Not reached | PASS | Fails closed |
 
-L3 checks that a client exists, not that it has the right key.
+These layouts were checked with L3 alone:
+
+| Where the key is set | L3 before | L3 now |
+|---|---|---|
+| In the `__main__` block | Fails closed | Fails closed |
+| In another file, as `openai.api_key = ...` | Fails closed, the engine skips the call | Same |
+| In another file, in a form the engine does not see, such as `setattr(openai, "api_key", ...)` | PASS | Fails closed |
+
+If L1 fails, the client is still listed in the Guided Issue. If L2 fails, the run stops without a
+Guided Issue, as it does for every L2 failure.
+
+See `clients_without_the_key()` in `src/patchwright/verify/l3_late_clients.py` and
+`tests/test_l3_client_key.py`.
 
 ## Possible fix
 
