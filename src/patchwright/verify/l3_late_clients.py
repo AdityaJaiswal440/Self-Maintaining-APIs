@@ -12,6 +12,7 @@ import ast
 from collections import Counter
 from collections.abc import Iterator
 
+from patchwright.verify.l3_global_key import global_key_values
 from patchwright.verify.l3_scopes import (
     Binding,
     FileScopes,
@@ -43,6 +44,52 @@ def newly_missing_clients(original: FileScopes, patched: FileScopes) -> Iterator
                 if not comparable or count > before[owner]:
                     bad |= {use for use in uses if _owner(patched, use) == owner}
         yield from sorted({(use.lineno, name) for use in bad})
+
+
+def clients_without_the_key(
+    original: FileScopes, patched: FileScopes
+) -> list[tuple[ast.Call, str]]:
+    """(call, SDK) of every client the patch adds that does not get a key the file already set.
+
+    The engine moves `stripe.api_key = k` to `StripeClient(api_key=k)`. Any other client it adds
+    reads its key from the environment. Clients that were there before the patch do not count.
+    """
+    known = Counter(_client_and_key(call, cls) for call, cls in _created_clients(original))
+    added = []
+    for call, cls in _created_clients(patched):
+        if known[_client_and_key(call, cls)] > 0:
+            known[_client_and_key(call, cls)] -= 1
+        else:
+            added.append((call, cls))
+    moved = {
+        sdk: Counter(ast.unparse(value) for value in global_key_values(original, sdk))
+        for sdk in {cls.split(".")[0] for _, cls in added}
+    }
+    result = []
+    for call, cls in reversed(added):  # the added client is above the one that took over the key
+        sdk, key = cls.split(".")[0], _client_and_key(call, cls)[1]
+        if moved[sdk][key] > 0:
+            moved[sdk][key] -= 1
+        else:
+            result.append((call, sdk))
+    return result[::-1]
+
+
+def _created_clients(scopes: FileScopes) -> list[tuple[ast.Call, str]]:
+    """(call, class) of every `OpenAI(...)` or `StripeClient(...)`, from top to bottom."""
+    found = []
+    for node in ast.walk(scopes.tree):
+        if isinstance(node, ast.Call):
+            called = scopes.resolve(node)
+            if called is not None and called.dotted in scopes.client_classes:
+                found.append((node, called.dotted))
+    return sorted(found, key=lambda item: (item[0].lineno, item[0].col_offset))
+
+
+def _client_and_key(call: ast.Call, cls: str) -> tuple[str, str]:
+    keys = [kw.value for kw in call.keywords if kw.arg in {"api_key", None}]
+    keys += call.args[:1]  # StripeClient("sk_...")
+    return cls, ", ".join(ast.unparse(key) for key in keys)
 
 
 def _client_class(scopes: FileScopes, binding: Binding) -> str | None:

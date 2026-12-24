@@ -42,8 +42,12 @@ from patchwright.verify.l1_static import parse, python_files
 from patchwright.verify.l2 import L2Result
 from patchwright.verify.l3_arguments import DictContents, dict_contents
 from patchwright.verify.l3_forms import FormError, decode_form
-from patchwright.verify.l3_global_key import key_dependents, removed_global_keys
-from patchwright.verify.l3_late_clients import newly_missing_clients
+from patchwright.verify.l3_global_key import (
+    key_dependents,
+    removed_global_keys,
+    sets_global_key,
+)
+from patchwright.verify.l3_late_clients import clients_without_the_key, newly_missing_clients
 from patchwright.verify.l3_leftovers import Leftover, find_leftovers
 from patchwright.verify.l3_response import ResponseTracker
 from patchwright.verify.l3_rewrites import unproven_rewrites
@@ -692,8 +696,8 @@ def leftover_checks(
     *,
     plan: PatchPlan,
 ) -> list[ContractCheck]:
-    """Failed checks for old usage covered by the spec that the plan did not migrate, and for
-    calls that need a module-level API key the plan removes."""
+    """Failed checks for old usage covered by the spec that the plan did not migrate, for
+    calls that need a module-level API key the plan removes, and for clients added without it."""
     files = _load_source_files(patched_repo) if files is None else files
     planned = {occ.node for occ in (matched or {}).values() if occ.node}
     found = {(item.file, item.line): item for item in find_leftovers(files, spec, planned)}
@@ -709,6 +713,7 @@ def leftover_checks(
         )
         for item in sorted(found.values())
     ]
+    checks += _keyless_client_checks(plan, patched_repo, files)
     for rel in python_files(patched_repo):
         if rel in files or _is_test_file(rel) or Path(rel).name == "conftest.py":
             continue
@@ -720,6 +725,39 @@ def leftover_checks(
                 )
             )
     return checks
+
+
+def _keyless_client_checks(
+    plan: PatchPlan, repo: Path, files: dict[str, FileScopes]
+) -> list[ContractCheck]:
+    """Failed checks for clients the patch adds without the key that the original code sets."""
+    originals = dict(files)
+    added: list[tuple[str, int, str, str]] = []
+    for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
+        versions = _before_and_after(plan, repo, rel)
+        if isinstance(versions, str):
+            continue  # every planned call in this file is reported as not located
+        if rel in files:  # not test code
+            originals[rel] = versions[0]
+        added += [
+            (rel, call.lineno, ast.unparse(call), sdk)
+            for call, sdk in clients_without_the_key(*versions)
+        ]
+    key_files = {
+        sdk: sorted(rel for rel, scopes in originals.items() if sets_global_key(scopes, sdk))
+        for sdk in {sdk for *_, sdk in added}
+    }
+    return [
+        ContractCheck(
+            call_id=f"client:{rel}:{line}",
+            method="sdk_signature",
+            ok=False,
+            detail=f"The patch adds `{code}` without the key that the original code sets in "
+            f"{', '.join(key_files[sdk])}",
+        )
+        for rel, line, code, sdk in added
+        if key_files[sdk]
+    ]
 
 
 def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:

@@ -21,6 +21,7 @@ _KEYLESS_NAMES = frozenset({
 _KEYLESS_PARTS = frozenset({
     "error", "types", "lib", "util", "http_client", "Webhook", "WebhookSignature",
 })  # fmt: skip
+_KEY_SETTINGS = frozenset({"api_key", "api_key_path"})
 _CLASS_CHECKS = frozenset({"isinstance", "issubclass", "cast", "type"})
 
 
@@ -37,6 +38,38 @@ def removed_global_keys(spec: ChangeSpec, plan: PatchPlan) -> set[str]:
         for site in plan.call_site_evidence
         if site.call_id in planned and rules & set(site.rule_ids)
     }
+
+
+def sets_global_key(scopes: FileScopes, sdk: str) -> bool:
+    """Whether the file sets `stripe.api_key` (or the like) anywhere, in any way we can see."""
+    for node in ast.walk(scopes.tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            if node.attr in _KEY_SETTINGS and _is_sdk_module(scopes, node.value, sdk):
+                return True
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "setattr":
+            name = node.args[1] if len(node.args) > 1 else None
+            is_key = not isinstance(name, ast.Constant) or name.value in _KEY_SETTINGS
+            if is_key and node.args and _is_sdk_module(scopes, node.args[0], sdk):
+                return True
+    return False
+
+
+def global_key_values(scopes: FileScopes, sdk: str) -> list[ast.expr]:
+    """What `<sdk>.api_key = <value>` assigns; the patch engine moves these into a client."""
+    return [
+        binding.value
+        for target, binding in scopes.attribute_stores
+        if binding.value is not None
+        and target.attr == "api_key"
+        and _is_sdk_module(scopes, target.value, sdk)
+    ]
+
+
+def _is_sdk_module(scopes: FileScopes, node: ast.expr, sdk: str) -> bool:
+    if _symbol(scopes, node, sdk) == sdk:
+        return True
+    resolved = scopes.resolve(node)  # `from app import openai`
+    return resolved is not None and resolved.dotted.rpartition(".")[2] == sdk
 
 
 def key_dependents(
