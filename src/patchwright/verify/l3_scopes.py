@@ -219,11 +219,49 @@ class FileScopes:
         if imports:  # `except ImportError: stripe = None` does not make it another module
             bindings = [b for b in bindings if not _is_none(b.value)]
         resolved = self._agree(bindings, seen)
-        if resolved is None or not resolved.is_instance:
+        if resolved is not None and (
+            not resolved.is_instance
+            or bindings[0].kind == "param"
+            or self._surely_assigned(node, home)
+        ):
             return resolved
-        if bindings[0].kind == "param" or self._surely_assigned(node, home):
-            return resolved
-        return None
+        return self._late_module_client(node, home, bindings, seen)
+
+    def _late_module_client(
+        self, use: ast.Name, home: Scope, bindings: list[Binding], seen: frozenset[ast.AST]
+    ) -> Resolved | None:
+        """A module-level client that is only created when the program runs.
+
+        Either a function does it (`global client; client = OpenAI()`, with `client = None`
+        before), or the `if __name__ == "__main__":` block. Every assignment must be None or the
+        same kind of client, and only code inside functions may rely on it.
+        """
+        if home is not self.module or not self._in_function(use):
+            return None
+        real = [
+            b
+            for b in bindings
+            if not _is_none(b.value) and not (isinstance(b.node, ast.AnnAssign) and not b.value)
+        ]
+        if not any(self._in_function(b.node) or self._in_main_block(b, use.id) for b in real):
+            return None
+        resolved = self._agree(real, seen)
+        return resolved if resolved is not None and resolved.is_instance else None
+
+    def _in_function(self, node: ast.AST | None) -> bool:
+        while node is not None and not isinstance(node, FunctionNode | ast.Lambda):
+            node = self.parents.get(node)
+        return node is not None
+
+    def _in_main_block(self, binding: Binding, name: str) -> bool:
+        """Always assigned by `if __name__ == "__main__":` at the top level of the file."""
+        return any(
+            isinstance(stmt, ast.If)
+            and _is_main_check(stmt.test)
+            and _block_binds(stmt.body, name)
+            and any(binding.node is inner for inner in ast.walk(stmt))
+            for stmt in self.tree.body
+        )
 
     def _agree(self, bindings: list[Binding], seen: frozenset[ast.AST]) -> Resolved | None:
         """The single thing all bindings stand for; None if any is unknown or they differ."""
@@ -327,6 +365,15 @@ def preceding(parent: ast.AST, node: ast.AST) -> list[ast.stmt]:
 
 def _is_none(value: ast.expr | None) -> bool:
     return isinstance(value, ast.Constant) and value.value is None
+
+
+def _is_main_check(test: ast.expr) -> bool:
+    if not (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Eq)):
+        return False
+    sides = [test.left, *test.comparators]
+    return len(sides) == 2 and {
+        getattr(side, "id", None) or getattr(side, "value", None) for side in sides
+    } == {"__name__", "__main__"}
 
 
 def _last_name(node: ast.expr) -> str:
