@@ -66,21 +66,23 @@ _CLIENT_CTORS: dict[str, str] = {
     "stripe.StripeClient": "stripe.StripeClient",
 }
 
-_SDK_TRANSPORT_KWARGS = frozenset({
-    "api_key",
-    "stripe_version",
-    "stripe_account",
-    "stripe_context",
-    "max_network_retries",
-    "idempotency_key",
-    "content_type",
-    "headers",
-    "extra_headers",
-    "extra_query",
-    "extra_body",
-    "timeout",
-    "options",
-})
+_SDK_TRANSPORT_KWARGS = frozenset(
+    {
+        "api_key",
+        "stripe_version",
+        "stripe_account",
+        "stripe_context",
+        "max_network_retries",
+        "idempotency_key",
+        "content_type",
+        "headers",
+        "extra_headers",
+        "extra_query",
+        "extra_body",
+        "timeout",
+        "options",
+    }
+)
 
 _API_HOSTS = {"openai": "api.openai.com", "stripe": "api.stripe.com"}
 
@@ -110,6 +112,13 @@ class L3Result(Strict):
     @property
     def ok(self) -> bool:
         return not self.uncovered_call_ids and all(c.ok for c in self.checks)
+
+
+def make_check(
+    call_id: str, detail: str, *, method: str = "sdk_signature", ok: bool = False
+) -> ContractCheck:
+    """One L3 finding. Fails unless told otherwise."""
+    return ContractCheck(call_id=call_id, method=method, ok=ok, detail=detail)  # type: ignore[arg-type]
 
 
 # Standalone script run inside target-venv; imports public SDK symbols only (no customer repo code).
@@ -589,9 +598,9 @@ def _line_map_for(plan: PatchPlan, rel_file: str, patched_text: str) -> LineMap 
 def _starts_and_ends_code(site: PlannedSite, original: ast.Module) -> bool:
     """Whether the rebuilt pre-patch file really has code at the position the plan names."""
     spans = [n for n in ast.walk(original) if isinstance(n, ast.expr | ast.stmt)]
-    return any((n.lineno, n.col_offset) == (site.start_line, site.start_col) for n in spans) and any(
-        (n.end_lineno, n.end_col_offset) == (site.end_line, site.end_col) for n in spans
-    )
+    return any(
+        (n.lineno, n.col_offset) == (site.start_line, site.start_col) for n in spans
+    ) and any((n.end_lineno, n.end_col_offset) == (site.end_line, site.end_col) for n in spans)
 
 
 def _collect_patched_probes(
@@ -699,11 +708,8 @@ def leftover_checks(
         line, code = getattr(node, "lineno", 1), " ".join(ast.unparse(node).split())[:100]
         found.setdefault((rel, line), Leftover(rel, line, f"{reason}: `{code}`"))
     checks = [
-        ContractCheck(
-            call_id=f"leftover:{item.file}:{item.line}",
-            method="sdk_signature",
-            ok=False,
-            detail=f"Old usage outside the plan: {item.detail}",
+        make_check(
+            f"leftover:{item.file}:{item.line}", f"Old usage outside the plan: {item.detail}"
         )
         for item in sorted(found.values())
     ]
@@ -713,11 +719,7 @@ def leftover_checks(
             continue
         if spec.sdk_package.encode() in (patched_repo / rel).read_bytes():
             detail = f"File uses {spec.sdk_package} but cannot be parsed, so it was not checked"
-            checks.append(
-                ContractCheck(
-                    call_id=f"leftover:{rel}:1", method="sdk_signature", ok=False, detail=detail
-                )
-            )
+            checks.append(make_check(f"leftover:{rel}:1", detail))
     return checks
 
 
@@ -742,11 +744,9 @@ def _keyless_client_checks(
         for sdk in {sdk for *_, sdk in added}
     }
     return [
-        ContractCheck(
-            call_id=f"client:{rel}:{line}",
-            method="sdk_signature",
-            ok=False,
-            detail=f"The patch adds `{code}` without the key that the original code sets in "
+        make_check(
+            f"client:{rel}:{line}",
+            f"The patch adds `{code}` without the key that the original code sets in "
             f"{', '.join(key_files[sdk])}",
         )
         for rel, line, code, sdk in added
@@ -762,11 +762,9 @@ def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
         if isinstance(versions, str):
             continue  # every planned call in this file is reported as not located
         checks += [
-            ContractCheck(
-                call_id=f"client:{rel}:{line}",
-                method="sdk_signature",
-                ok=False,
-                detail=f"`{name}` may not exist yet when this function runs: the patch creates it, "
+            make_check(
+                f"client:{rel}:{line}",
+                f"`{name}` may not exist yet when this function runs: the patch creates it, "
                 "or first uses it, somewhere that does not always run before",
             )
             for line, name in newly_missing_clients(*versions)
@@ -774,9 +772,7 @@ def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
     return checks
 
 
-def _before_and_after(
-    plan: PatchPlan, repo: Path, rel: str
-) -> tuple[FileScopes, FileScopes] | str:
+def _before_and_after(plan: PatchPlan, repo: Path, rel: str) -> tuple[FileScopes, FileScopes] | str:
     """A patched file as it was before and as it is now, or why that cannot be told."""
     try:
         text = (repo / rel).read_text(encoding="utf-8")
@@ -801,11 +797,7 @@ def _rewrite_checks(
         versions = _before_and_after(plan, repo, rel)
         if isinstance(versions, str):
             detail = f"Cannot check which response accesses were rewritten in {rel}: {versions}"
-            checks.append(
-                ContractCheck(
-                    call_id=f"rewrite:{rel}:1", method="sdk_signature", ok=False, detail=detail
-                )
-            )
+            checks.append(make_check(f"rewrite:{rel}:1", detail))
             continue
         planned = {(o.line, o.col) for o in matched.values() if o.file == rel and o.kind == "call"}
         unproven = unproven_rewrites(*versions, planned)
@@ -814,11 +806,7 @@ def _rewrite_checks(
                 f"The patch rewrote a dict access to `{code}`, but this is not proven to be an "
                 "SDK response in this function"
             )
-            checks.append(
-                ContractCheck(
-                    call_id=f"rewrite:{rel}:{line}", method="sdk_signature", ok=False, detail=detail
-                )
-            )
+            checks.append(make_check(f"rewrite:{rel}:{line}", detail))
     return checks
 
 
@@ -839,7 +827,7 @@ def _response_checks(
     if not tracker.problems([node for nodes in sources.values() for node in nodes]):
         return []
     return [
-        ContractCheck(call_id=call_id, method="sdk_signature", ok=False, detail=problem)
+        make_check(call_id, problem)
         for call_id, nodes in sources.items()
         for problem in tracker.problems(nodes)
     ]
@@ -876,28 +864,23 @@ def _validate_payload_against_schema(
     filtered = {k: v for k, v in payload.items() if k not in _SDK_TRANSPORT_KWARGS}
     for removed in delta.removed_request_params:
         if removed in filtered:
-            return ContractCheck(
-                call_id=call_id,
+            return make_check(
+                call_id,
+                f"Removed request parameter {removed!r} still present in call payload",
                 method="openapi_request",
-                ok=False,
-                detail=f"Removed request parameter {removed!r} still present in call payload",
             )
 
     for req_param in delta.added_required_request_params:
         if req_param not in filtered:
-            return ContractCheck(
-                call_id=call_id,
+            return make_check(
+                call_id,
+                f"Added required request parameter {req_param!r} missing from call payload",
                 method="openapi_request",
-                ok=False,
-                detail=f"Added required request parameter {req_param!r} missing from call payload",
             )
 
     if delta.request_body_schema is None:
-        return ContractCheck(
-            call_id=call_id,
-            method="openapi_request",
-            ok=True,
-            detail="Contract param delta checks passed",
+        return make_check(
+            call_id, "Contract param delta checks passed", method="openapi_request", ok=True
         )
 
     schema = delta.request_body_schema
@@ -913,18 +896,15 @@ def _validate_payload_against_schema(
 
     try:
         jsonschema.validate(instance=concrete_payload, schema=schema)
-        return ContractCheck(
-            call_id=call_id,
+        return make_check(
+            call_id,
+            f"Payload matches OpenAPI request schema ({len(concrete_payload)} field(s))",
             method="openapi_request",
             ok=True,
-            detail=f"Payload matches OpenAPI request schema ({len(concrete_payload)} field(s))",
         )
     except jsonschema.ValidationError as exc:
-        return ContractCheck(
-            call_id=call_id,
-            method="openapi_request",
-            ok=False,
-            detail=f"OpenAPI request schema violation: {exc.message}",
+        return make_check(
+            call_id, f"OpenAPI request schema violation: {exc.message}", method="openapi_request"
         )
 
 
@@ -977,17 +957,12 @@ def _validate_recorded_requests(
                 body = decode_form(body, delta.request_body_schema or {})
             except FormError as exc:
                 detail = f"Recorded form data cannot be decoded: {exc}"
-                checks.append(
-                    ContractCheck(call_id=cid, method="recorded_http", ok=False, detail=detail)
-                )
+                checks.append(make_check(cid, detail, method="recorded_http"))
                 continue
         if not isinstance(body, dict):
             checks.append(
-                ContractCheck(
-                    call_id=cid,
-                    method="recorded_http",
-                    ok=False,
-                    detail="Recorded HTTP body is not a structured object",
+                make_check(
+                    cid, "Recorded HTTP body is not a structured object", method="recorded_http"
                 )
             )
             continue
@@ -995,20 +970,17 @@ def _validate_recorded_requests(
             try:
                 jsonschema.validate(instance=body, schema=delta.request_body_schema)
                 checks.append(
-                    ContractCheck(
-                        call_id=cid,
+                    make_check(
+                        cid,
+                        f"Recorded {method} {delta.path} matches OpenAPI schema",
                         method="recorded_http",
                         ok=True,
-                        detail=f"Recorded {method} {delta.path} matches OpenAPI schema",
                     )
                 )
             except jsonschema.ValidationError as exc:
                 checks.append(
-                    ContractCheck(
-                        call_id=cid,
-                        method="recorded_http",
-                        ok=False,
-                        detail=f"Recorded HTTP schema mismatch: {exc.message}",
+                    make_check(
+                        cid, f"Recorded HTTP schema mismatch: {exc.message}", method="recorded_http"
                     )
                 )
     return checks
@@ -1095,31 +1067,16 @@ def run_l3(
             try:
                 date.fromisoformat(val.split(".")[0])
                 checks.append(
-                    ContractCheck(
-                        call_id=cid,
-                        method="sdk_signature",
-                        ok=True,
-                        detail=f"Valid ISO API version pin {pin_item['source']}={val}",
+                    make_check(
+                        cid, f"Valid ISO API version pin {pin_item['source']}={val}", ok=True
                     )
                 )
             except ValueError as exc:
-                checks.append(
-                    ContractCheck(
-                        call_id=cid,
-                        method="sdk_signature",
-                        ok=False,
-                        detail=f"Invalid API version pin date {val!r}: {exc}",
-                    )
-                )
+                checks.append(make_check(cid, f"Invalid API version pin date {val!r}: {exc}"))
                 uncovered.append(cid)
         else:
             checks.append(
-                ContractCheck(
-                    call_id=cid,
-                    method="sdk_signature",
-                    ok=False,
-                    detail=f"Dynamic or unparseable version pin at {pin_item['source']}",
-                )
+                make_check(cid, f"Dynamic or unparseable version pin at {pin_item['source']}")
             )
             uncovered.append(cid)
 
@@ -1151,38 +1108,24 @@ def run_l3(
             row = probe_results_by_id.get(key)
             ok = bool(row and row["sig_ok"])
             detail = row["sig_detail"] if row else f"Missing probe result for {cid}"
-            checks.append(ContractCheck(call_id=cid, method="sdk_signature", ok=ok, detail=detail))
+            checks.append(make_check(cid, detail, ok=ok))
             if not ok:
                 uncovered.append(cid)
             continue
 
         row = probe_results_by_id.get(key)
         if row is None:
-            checks.append(
-                ContractCheck(
-                    call_id=cid,
-                    method="sdk_signature",
-                    ok=False,
-                    detail="No target-venv probe output",
-                )
-            )
+            checks.append(make_check(cid, "No target-venv probe output"))
             uncovered.append(cid)
             continue
 
         sig_ok = bool(row["sig_ok"])
-        checks.append(
-            ContractCheck(call_id=cid, method="sdk_signature", ok=sig_ok, detail=row["sig_detail"])
-        )
+        checks.append(make_check(cid, row["sig_detail"], ok=sig_ok))
 
         td_ok = row["td_ok"]
         if td_ok is not None:
             checks.append(
-                ContractCheck(
-                    call_id=cid,
-                    method="typed_dict_params",
-                    ok=bool(td_ok),
-                    detail=row["td_detail"],
-                )
+                make_check(cid, row["td_detail"], method="typed_dict_params", ok=bool(td_ok))
             )
 
         schema_check: ContractCheck | None = None
@@ -1205,7 +1148,9 @@ def run_l3(
         if row["has_var_kw"]:
             non_trivial_ok = (td_ok is True) or (schema_check is not None and schema_check.ok)
         else:
-            non_trivial_ok = sig_ok or (td_ok is True) or (schema_check is not None and schema_check.ok)
+            non_trivial_ok = (
+                sig_ok or (td_ok is True) or (schema_check is not None and schema_check.ok)
+            )
 
         if call_failed or not non_trivial_ok:
             uncovered.append(cid)
@@ -1220,9 +1165,7 @@ def run_l3(
     # Every planned call site must have been matched to a real post-patch call. One that was not
     # is a call the patch lost or changed into something L3 cannot see: fail closed.
     for planned_cid, reason in missing.items():
-        checks.append(
-            ContractCheck(call_id=planned_cid, method="sdk_signature", ok=False, detail=reason)
-        )
+        checks.append(make_check(planned_cid, reason))
         uncovered.append(planned_cid)
         warnings.append(f"Call site {planned_cid} produced no post-patch L3 probe: {reason}")
 
@@ -1256,9 +1199,7 @@ def build_verification_report(
     base_tests = l2.base_tests if l2 else skipped
     patched_tests = l2.patched_tests if l2 else skipped
     stale_mock = (
-        l2.stale_mock
-        if l2
-        else StaleMockDiagnosis(classification="NONE", explanation="L2 not run")
+        l2.stale_mock if l2 else StaleMockDiagnosis(classification="NONE", explanation="L2 not run")
     )
 
     reasons: list[str] = []
@@ -1278,7 +1219,12 @@ def build_verification_report(
     else:
         reasons.append("L2 did not run")
 
-    l3_ok = l3 is not None and not l3.uncovered_call_ids and bool(l3.checks) and all(c.ok for c in l3.checks)
+    l3_ok = (
+        l3 is not None
+        and not l3.uncovered_call_ids
+        and bool(l3.checks)
+        and all(c.ok for c in l3.checks)
+    )
     if not l3_ok:
         reasons.append(
             f"L3 coverage/validation incomplete (uncovered={l3.uncovered_call_ids if l3 else 'not run'})"
