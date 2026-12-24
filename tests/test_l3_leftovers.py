@@ -73,6 +73,23 @@ LEFTOVERS = {
         TOKENS + "async def m(q, **kw):\n    return await " + create("a", "**kw") + "\n",
         "cannot",
     ),
+    "async-client-kwarg-added-through-another-name": (
+        MAX_TOKENS,
+        TOKENS
+        + 'async def m(q):\n    extra = {"top_p": 1}\n    other = extra\n'
+        + '    other["max_tokens"] = 5\n    return await '
+        + create("a", 'model="o1", **extra')
+        + "\n",
+        "cannot",
+    ),
+    "async-client-model-passed-twice": (
+        RETIRE,
+        MODEL
+        + "async def m(q):\n    return await "
+        + create("a", 'model="gpt-4-0613", **dict({"model": "gpt-4o"})')
+        + "\n",
+        "cannot",
+    ),
     "client-from-an-untyped-parameter": (
         MAX_TOKENS,
         TOKENS + "def m(q, llm):\n    return " + create("llm", 'model="o1", max_tokens=5') + "\n",

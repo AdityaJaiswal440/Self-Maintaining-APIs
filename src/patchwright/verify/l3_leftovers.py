@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from patchwright.discovery.python_adapter import _pin_value_is_affected
 from patchwright.schemas import ChangeSpec, CodemodRule, RuleKind
+from patchwright.verify.l3_arguments import DictContents, dict_contents
 from patchwright.verify.l3_scopes import FileScopes
 
 _CLIENTS = ("openai.OpenAI.", "stripe.StripeClient.")
@@ -221,66 +222,16 @@ def _is_getattr(node: ast.AST) -> bool:
 
 def _arguments(scopes: FileScopes, call: ast.Call) -> tuple[dict[str, ast.expr], bool]:
     """Keyword arguments including `**extras`, and whether that is certainly all of them."""
-    arguments: dict[str, ast.expr] = {}
-    complete = True
+    arguments = DictContents()
     for keyword in call.keywords:
-        if keyword.arg is not None:
-            arguments[keyword.arg] = keyword.value
-            continue
-        extra, known = _dict_items(scopes, keyword.value)
-        arguments.update(extra)
-        complete = complete and known
-    return arguments, complete
-
-
-def _dict_items(
-    scopes: FileScopes, node: ast.expr, depth: int = 0
-) -> tuple[dict[str, ast.expr], bool]:
-    """Items a dict expression may hold, and whether that is certainly all of them."""
-    items: dict[str, ast.expr] = {}
-    if isinstance(node, ast.Dict):
-        complete = True
-        for key, value in zip(node.keys, node.values, strict=True):
-            if key is None:
-                extra, known = _dict_items(scopes, value, depth + 1)
-                items.update(extra)
-                complete = complete and known
-            elif isinstance(key, ast.Constant):
-                items[str(key.value)] = value
-            else:
-                complete = False
-        return items, complete
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
-        items, complete = _arguments(scopes, node)
-        return items, complete and not node.args
-    if not isinstance(node, ast.Name) or depth > 4:
-        return items, False
-    found = scopes.bindings_of(node)
-    complete = found is not None
-    for binding in found[1] if found else []:
-        if binding.value is None:
-            complete = False
-            continue
-        extra, known = _dict_items(scopes, binding.value, depth + 1)
-        items.update(extra)
-        complete = complete and known
-    # `extras["max_tokens"] = 5` and `extras.update(...)` add items after the dict is created.
-    for other in ast.walk(scopes.tree):
-        if not isinstance(other, ast.Name) or other.id != node.id or other is node:
-            continue
-        same = scopes.bindings_of(other)
-        parent = scopes.parents.get(other)
-        if found is None or same is None or same[0] is not found[0]:
-            continue
-        if isinstance(parent, ast.Subscript) and isinstance(parent.ctx, ast.Store):
-            owner = scopes.parents.get(parent)
-            if isinstance(parent.slice, ast.Constant) and isinstance(owner, ast.Assign):
-                items[str(parent.slice.value)] = owner.value
-            else:
-                complete = False
-        elif isinstance(parent, ast.Attribute) and parent.attr in {"update", "setdefault"}:
-            complete = False
-    return items, complete
+        if keyword.arg is None:
+            more = dict_contents(scopes, keyword.value)
+        else:
+            more = DictContents({keyword.arg: keyword.value})
+        if more.items.keys() & arguments.items.keys():
+            arguments.complete = False  # passed twice; only one of the values is kept here
+        arguments.merge(more)
+    return arguments.items, arguments.complete
 
 
 def _constants(scopes: FileScopes, node: ast.expr, depth: int = 0) -> tuple[set[str], bool]:
