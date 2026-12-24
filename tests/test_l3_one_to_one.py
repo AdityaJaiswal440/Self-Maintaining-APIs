@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from patchwright.schemas import PatchPlan
-from patchwright.verify.l3_contract import L3Result, run_l3
-from patchwright.verify.l3_sites import Occurrence, PlannedSite, build_line_map, match_sites
+from patchwright.verify.l3 import L3Result, run_l3
+from patchwright.verify.l3.sites import Occurrence, PlannedSite, build_line_map, match_sites
 from tests.test_l3_hardening import (
     INVOICE,
     assert_accounted,

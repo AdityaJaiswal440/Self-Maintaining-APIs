@@ -12,8 +12,8 @@ import ast
 from collections import Counter
 from collections.abc import Iterator
 
-from patchwright.verify.l3_global_key import global_key_values
-from patchwright.verify.l3_scopes import (
+from patchwright.verify.l3.global_key import global_key_values
+from patchwright.verify.l3.scopes import (
     Binding,
     FileScopes,
     FunctionNode,

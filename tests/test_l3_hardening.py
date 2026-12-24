@@ -14,7 +14,7 @@ from patchwright.discovery import PythonAdapter
 from patchwright.patch import apply_proactive_test_sync, build_tier_a_patch_plan
 from patchwright.registry.loader import load_specs_from_registry
 from patchwright.schemas import ChangeSpec, PatchPlan
-from patchwright.verify.l3_contract import L3Result, run_l3
+from patchwright.verify.l3 import L3Result, run_l3
 
 DEV = Path("evals/fixtures/dev")
 INVOICE = "stripe-invoice-billing-rename"
@@ -255,7 +255,7 @@ def test_unrelated_call_before_the_planned_one_does_not_take_its_id(
 
 
 # ---------- Task 4: a bad recording blocks, a good one covers nothing ----------
-from patchwright.verify import l3_contract
+from patchwright.verify.l3 import recordings
 
 
 def recording(body: dict) -> dict:
@@ -271,7 +271,7 @@ def invoice_spec_with_schema() -> ChangeSpec:
 
 
 def test_failed_recording_blocks() -> None:
-    (check,) = l3_contract._validate_recorded_requests(
+    (check,) = recordings._validate_recorded_requests(
         [recording({"customer": 5})], invoice_spec_with_schema()
     )
     assert not check.ok

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from patchwright.verify.l3_contract import L3Result, run_l3
+from patchwright.verify.l3 import L3Result, run_l3
 from tests.test_l3_hardening import (
     OPENAI_V1,
     load_spec,

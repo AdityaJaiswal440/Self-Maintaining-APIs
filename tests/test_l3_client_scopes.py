@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from patchwright.verify.l3_contract import L3Result, run_l3
-from patchwright.verify.l3_scopes import FileScopes
+from patchwright.verify.l3 import L3Result, run_l3
+from patchwright.verify.l3.scopes import FileScopes
 from tests.test_l3_hardening import (
     OPENAI_V1,
     assert_accounted,

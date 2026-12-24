@@ -1132,7 +1132,7 @@ patchwright/
 │   ├── verify/env_prep.py          # Phase A dual-venv builder (base-venv + target-venv)
 │   ├── verify/l1_static.py         # ruff + pyright
 │   ├── verify/l2_sandbox.py        # host-sibling docker runner + stale-mock AST detector
-│   ├── verify/l3_contract.py       # signature/TypedDict, embedded OpenAPI, recorded HTTP, live sandbox
+│   ├── verify/l3/                  # contract.py runs L3: signature/TypedDict, embedded OpenAPI, recorded HTTP
 │   ├── verify/eval_hook.py         # OpenAI non-determinism hook
 │   ├── llm/gateway.py              # LiteLLM+Instructor, tiers, capability probe
 │   ├── llm/ratelimit.py            # token bucket + jittered backoff

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from patchwright.schemas import PatchPlan
-from patchwright.verify.l3_contract import L3Result, leftover_checks, run_l3
+from patchwright.verify.l3 import L3Result, leftover_checks, run_l3
 from tests.test_cli_l3_inputs import APPS, full_verify
 from tests.test_l3_hardening import (
     OPENAI_V1,

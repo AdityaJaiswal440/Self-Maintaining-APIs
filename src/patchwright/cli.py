@@ -38,7 +38,7 @@ from patchwright.scoping.evaluator import (
 from patchwright.verify.env_prep import EnvPrepError, prepare_environments
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
 from patchwright.verify.l2 import run_l2
-from patchwright.verify.l3_contract import (
+from patchwright.verify.l3 import (
     RecorderError,
     build_verification_report,
     leftover_checks,

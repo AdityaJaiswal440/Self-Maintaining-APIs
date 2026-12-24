@@ -13,7 +13,7 @@ from patchwright.schemas import StaleMockDiagnosis, ToolResult, ToolStatus
 from patchwright.verify.env_prep import Environments
 from patchwright.verify.l1_static import L1Result
 from patchwright.verify.l2 import L2Result
-from patchwright.verify.l3_contract import L3Result, run_l3
+from patchwright.verify.l3 import L3Result, run_l3
 from tests.test_l3_hardening import (
     INVOICE,
     OPENAI_V1,

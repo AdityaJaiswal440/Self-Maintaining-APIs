@@ -12,8 +12,7 @@ import pytest
 
 from patchwright.recorder_plugin.patchwright_recorder import read_recorded_requests
 from patchwright.schemas import ChangeSpec
-from patchwright.verify import l3_contract
-from patchwright.verify.l3_contract import run_l3
+from patchwright.verify.l3 import recordings, run_l3
 from tests.test_l3_hardening import (
     load_spec,
     migrated_repo,
@@ -59,7 +58,7 @@ def check(body: Any, encoding: str = "form"):
         "body": body,
         "encoding": encoding,
     }
-    (result,) = l3_contract._validate_recorded_requests([entry], spec_with(SCHEMA))
+    (result,) = recordings._validate_recorded_requests([entry], spec_with(SCHEMA))
     return result
 
 

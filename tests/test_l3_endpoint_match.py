@@ -6,7 +6,7 @@ import pytest
 
 from patchwright.recorder_plugin.patchwright_recorder import _is_target_url
 from patchwright.schemas import ChangeSpec
-from patchwright.verify import l3_contract
+from patchwright.verify.l3 import recordings
 from tests.test_l3_hardening import INVOICE, OPENAI_V1, load_spec
 
 WRONG_BODY = {"nonsense": True}  # fails the schema, so a check appears iff the endpoint matches
@@ -16,7 +16,7 @@ def checks(
     url: str, method: str = "POST", spec_id: str = INVOICE, spec: ChangeSpec | None = None
 ) -> list:
     entry = {"method": method, "url": url, "body": WRONG_BODY, "encoding": "json"}
-    return l3_contract._validate_recorded_requests([entry], spec or load_spec(spec_id))
+    return recordings._validate_recorded_requests([entry], spec or load_spec(spec_id))
 
 
 @pytest.mark.parametrize(

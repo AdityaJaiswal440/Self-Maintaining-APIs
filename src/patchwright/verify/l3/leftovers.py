@@ -13,8 +13,8 @@ from dataclasses import dataclass
 
 from patchwright.discovery.python_adapter import _pin_value_is_affected
 from patchwright.schemas import ChangeSpec, CodemodRule, RuleKind
-from patchwright.verify.l3_arguments import DictContents, dict_contents
-from patchwright.verify.l3_scopes import FileScopes
+from patchwright.verify.l3.arguments import DictContents, dict_contents
+from patchwright.verify.l3.scopes import FileScopes
 
 _CLIENTS = ("openai.OpenAI.", "stripe.StripeClient.")
 

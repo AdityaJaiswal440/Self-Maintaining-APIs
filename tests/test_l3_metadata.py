@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from patchwright.verify import l3_contract
-from patchwright.verify.l3_contract import run_l3
+from patchwright.verify.l3 import run_l3
+from patchwright.verify.l3.payload import _validate_payload_against_schema
 from tests.test_l3_hardening import (
     load_spec,
     migrated_repo,
@@ -27,7 +27,7 @@ def static_check(sdk: str = "stripe", schema: dict | None = None, **payload: obj
         delta = spec.contract_schema_delta.model_copy(update={"request_body_schema": body})
         changes["contract_schema_delta"] = delta
     values = {"amount": 500, "currency": "usd", **payload}
-    return l3_contract._validate_payload_against_schema(
+    return _validate_payload_against_schema(
         "c", {k: (v, True) for k, v in values.items()}, spec.model_copy(update=changes)
     )
 

@@ -21,7 +21,7 @@ from patchwright.schemas import (
 from patchwright.verify import docker_sandbox
 from patchwright.verify.env_prep import create_sandbox_venv
 from patchwright.verify.l2 import L2Result
-from patchwright.verify.l3_contract import (
+from patchwright.verify.l3 import (
     L3Result,
     build_verification_report,
     run_l3,

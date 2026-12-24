@@ -12,8 +12,8 @@ import ast
 import builtins
 
 from patchwright.patch.tier_a_libcst.response_access import _RESPONSE_ATTR_KEYS as RESPONSE_KEYS
-from patchwright.verify.l3_arguments import set_only_in_its_scope, value_at
-from patchwright.verify.l3_scopes import (
+from patchwright.verify.l3.arguments import set_only_in_its_scope, value_at
+from patchwright.verify.l3.scopes import (
     Binding,
     FileScopes,
     FunctionNode,

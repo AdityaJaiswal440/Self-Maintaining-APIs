@@ -6,7 +6,7 @@ from patchwright import cli
 from patchwright.registry.loader import load_specs_from_registry
 from patchwright.schemas import ContractCheck, StaleMockDiagnosis, ToolResult, ToolStatus
 from patchwright.verify.l2 import L2Result
-from patchwright.verify.l3_contract import L3Result, build_verification_report
+from patchwright.verify.l3 import L3Result, build_verification_report
 
 
 def spec(spec_id: str):

@@ -10,8 +10,8 @@ import ast
 from collections.abc import Iterator
 
 from patchwright.schemas import ChangeSpec, PatchPlan, RuleKind
-from patchwright.verify.l3_arguments import dict_contents
-from patchwright.verify.l3_scopes import FileScopes, Scope
+from patchwright.verify.l3.arguments import dict_contents
+from patchwright.verify.l3.scopes import FileScopes, Scope
 
 # These work without a key, or are not requests at all.
 _KEYLESS_NAMES = frozenset({

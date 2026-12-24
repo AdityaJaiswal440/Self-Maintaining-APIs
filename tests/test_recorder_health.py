@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 
 from patchwright import cli
-from patchwright.verify import docker_sandbox, l3_contract
+from patchwright.verify import docker_sandbox
 from patchwright.verify.env_prep import create_sandbox_venv
-from patchwright.verify.l3_contract import RecorderError, run_recorded_http_in_sandbox
+from patchwright.verify.l3 import RecorderError, recordings, run_recorded_http_in_sandbox
 
 ENTRY = {"method": "POST", "url": "https://api.stripe.com/v1/invoices", "body": {"customer": "c"}}
 
@@ -36,8 +36,8 @@ def fake_sandbox(
         )  # fmt: skip
 
     image = docker_sandbox.SandboxImage("sha256:abc", "3.11", "aarch64-unknown-linux-gnu")
-    monkeypatch.setattr(l3_contract.docker_sandbox, "find_image", lambda: image)
-    monkeypatch.setattr(l3_contract.docker_sandbox, "run_tests", run_tests)
+    monkeypatch.setattr(recordings.docker_sandbox, "find_image", lambda: image)
+    monkeypatch.setattr(recordings.docker_sandbox, "run_tests", run_tests)
 
 
 @pytest.fixture
@@ -135,14 +135,15 @@ def test_crashing_plugin_in_docker_is_reported(
     tmp_path: Path, sandbox_venv: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     package = tmp_path / "patchwright"
-    real = Path(l3_contract.__file__).resolve().parents[1] / "recorder_plugin"
+    real = Path(recordings.__file__).resolve().parents[2] / "recorder_plugin"
     shutil.copytree(real, package / "recorder_plugin")
     plugin = package / "recorder_plugin" / "patchwright_recorder.py"
     text = plugin.read_text(encoding="utf-8")
     head = "def pytest_configure(config: Any) -> None:\n"
     assert head in text
     plugin.write_text(text.replace(head, head + '    raise RuntimeError("x")\n'), encoding="utf-8")
-    monkeypatch.setattr(l3_contract, "__file__", str(package / "verify" / "l3_contract.py"))
+    fake = package / "verify" / "l3" / "recordings.py"
+    monkeypatch.setattr(recordings, "__file__", str(fake))
     run = tmp_path / "run"
     run.mkdir()
     with pytest.raises(RecorderError, match="never started"):

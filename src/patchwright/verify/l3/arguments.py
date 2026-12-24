@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
-from patchwright.verify.l3_scopes import Binding, FileScopes, FunctionNode, Scope, preceding
+from patchwright.verify.l3.scopes import Binding, FileScopes, FunctionNode, Scope, preceding
 
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 _READING_METHODS = frozenset({"get", "items", "keys", "values", "copy"})

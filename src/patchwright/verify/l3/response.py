@@ -15,7 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from patchwright.patch.tier_a_libcst.response_access import _RESPONSE_ATTR_KEYS as RESPONSE_KEYS
-from patchwright.verify.l3_scopes import FileScopes, FunctionNode, Scope, preceding
+from patchwright.verify.l3.scopes import FileScopes, FunctionNode, Scope, preceding
 
 OBJECT, GROUP = "object", "group"  # a response (or part of one) / a container holding some
 NOTHING: frozenset[str] = frozenset()
