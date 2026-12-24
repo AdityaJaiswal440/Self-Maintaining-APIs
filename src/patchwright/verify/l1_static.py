@@ -41,6 +41,15 @@ REMOVED_SYMBOL_KINDS = {
     RuleKind.RENAME_IMPORT,
     RuleKind.GLOBAL_TO_CLIENT,
 }
+# These say "this may be None" or "this type is not precise enough". The old SDK had no types, so on
+# correct migrated code they are noise. Removed names, wrong arguments and `r["x"]` stay errors.
+IGNORED_PYRIGHT_RULES = {
+    "reportArgumentType",
+    "reportOptionalMemberAccess",
+    "reportOptionalSubscript",
+    "reportOptionalIterable",
+    "reportReturnType",
+}
 TIMEOUT_SECONDS = 600
 
 
@@ -148,7 +157,7 @@ def pyright_findings(repo: Path, files: list[str], python: Path) -> list[Finding
             item["range"]["start"]["line"] + 1,
         )
         for item in diagnostics
-        if item["severity"] == "error"
+        if item["severity"] == "error" and item.get("rule") not in IGNORED_PYRIGHT_RULES
     ]
 
 

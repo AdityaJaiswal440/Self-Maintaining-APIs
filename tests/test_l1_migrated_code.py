@@ -1,0 +1,120 @@
+"""The real L1, with real pyright and both real SDKs, on code the engine migrated to OpenAI v1."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from patchwright.verify.l1_static import L1Result, run_l1
+from tests.test_l3_hardening import (
+    DEV,
+    OPENAI_V1,
+    edit,
+    load_spec,
+    migrate,
+    openai_py,  # noqa: F401 - fixture
+)
+
+HEAD = 'import openai\n\nopenai.api_key = "k"\n\n\n'
+CREATE = 'openai.ChatCompletion.create(model="gpt-4o", messages={})'
+CALL = CREATE.format('[{"role": "user", "content": q}]')
+PATTERNS = {
+    "content.strip()": (
+        f"def ask(q: str) -> str:\n    r = {CALL}\n"
+        '    return r["choices"][0]["message"]["content"].strip()\n'
+    ),
+    "usage.total_tokens": (
+        f'def ask(q: str) -> int:\n    r = {CALL}\n    return r["usage"]["total_tokens"]\n'
+    ),
+    "messages in a variable": (
+        'def ask(q: str):\n    messages = [{"role": "user", "content": q}]\n'
+        f'    r = {CREATE.format("messages")}\n    return r["choices"][0]["message"]["content"]\n'
+    ),
+    "retry loop starting with None": (
+        "def ask(q: str):\n    r = None\n    for _ in range(3):\n        try:\n"
+        f"            r = {CALL}\n            break\n        except Exception:\n"
+        '            continue\n    return r["choices"][0]["message"]["content"]\n'
+    ),
+}
+
+
+@pytest.fixture(scope="session")
+def old_openai_py(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    venv = tmp_path_factory.mktemp("l1-openai-old") / "venv"
+    python = venv / "bin" / "python"
+    subprocess.run(["uv", "venv", str(venv), "--python", sys.executable, "-q"], check=True)
+    install = ["uv", "pip", "install", "--python", str(python), "-q"]
+    subprocess.run([*install, "openai==0.28.1", "pytest==8.3.5"], check=True)
+    return python
+
+
+def l1_after_migration(
+    base: Path, old: Path, new: Path, *edits: tuple[str, str, str]
+) -> L1Result:
+    """Migrate a copy of `base` with the real engine, change it if asked, and run the real L1."""
+    spec = load_spec(OPENAI_V1)
+    patched = base.parent / "patched"
+    shutil.copytree(base, patched)
+    plan = migrate(patched, spec)
+    assert plan.patches
+    for name, before, after in edits:
+        edit(patched, name, before, after)
+    changed = [patch.file for patch in plan.patches]
+    return run_l1(base, patched, changed, spec.deterministic_codemod_rule, old, new)
+
+
+def app(tmp_path: Path, body: str) -> Path:
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "app.py").write_text(HEAD + body, encoding="utf-8")
+    return base
+
+
+@pytest.mark.parametrize("name", PATTERNS)
+def test_common_migrated_code_passes(
+    name: str,
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    result = l1_after_migration(app(tmp_path, PATTERNS[name]), old_openai_py, openai_py)
+    assert result.ok, result
+
+
+@pytest.mark.parametrize("case_id", ["O05"])
+def test_valid_dev_case_passes(
+    case_id: str,
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    base = tmp_path / "base"
+    shutil.copytree(DEV / case_id / "repo", base)
+    result = l1_after_migration(base, old_openai_py, openai_py)
+    assert result.ok, result
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "rule"),
+    [
+        ("messages=messages", "messages=messages, bogus=1", "reportCallIssue"),
+        ("chat.completions.create", "chat.completions.make", "reportAttributeAccessIssue"),
+        ("r.choices[0]", 'r["choices"][0]', "reportIndexIssue"),
+    ],
+)
+def test_real_mistakes_still_fail(
+    before: str,
+    after: str,
+    rule: str,
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    base = app(tmp_path, PATTERNS["messages in a variable"])
+    result = l1_after_migration(base, old_openai_py, openai_py, ("app.py", before, after))
+    assert not result.types.ok
+    assert rule in result.types.summary
