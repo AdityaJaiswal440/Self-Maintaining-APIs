@@ -13,6 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from patchwright.cli import app
+from patchwright.recorder_plugin.patchwright_recorder import started_marker
 from patchwright.verify import docker_sandbox
 
 DEV = Path("evals/fixtures/dev")
@@ -63,6 +64,8 @@ def test_good_migration_passes_and_writes_a_pr_body(tmp_path: Path) -> None:
     assert (run_dir / "pr_body.md").exists()
     assert not (run_dir / "issue_body.md").exists()
     assert json.loads((run_dir / "l3_result.json").read_text(encoding="utf-8"))["warnings"] == []
+    # The recorder plugin leaves this file when pytest loads it inside the sandbox.
+    assert started_marker(run_dir / "l3_recorder" / "recorded_http.jsonl").is_file()
 
 
 def test_s07_mocked_ci_trap_writes_a_guided_issue_and_no_pr(tmp_path: Path) -> None:
