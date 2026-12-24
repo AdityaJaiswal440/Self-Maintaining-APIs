@@ -100,12 +100,17 @@ Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01�
 
 ### Current Status (`v0.1.0-alpha.1`)
 Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
-- The `patchwright` CLI (`src/patchwright/`): `run`, `scan`, `apply`, `registry`, `bench`, with signed ChangeSpec loading, version scoping, call-site discovery, the blast-radius gate, and Tier-A (`libcst`) deterministic patches. The compiled Stripe/OpenAI registry is in `registry/`.
+- The `patchwright` CLI (`src/patchwright/`): `run`, `scan`, `apply` and `registry`, with signed ChangeSpec loading, version scoping, call-site discovery, the blast-radius gate, and Tier-A (`libcst`) deterministic patches. The compiled Stripe/OpenAI registry is in `registry/`.
 - **Verification, all three layers** (`patchwright run --dry-run --full-verify`):
   - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan.
   - **L2** behavioral: pytest in a hardened `--network none` Docker sandbox (base vs patched) with `StaleMockDiagnosis`, and a repair retry for stale mocks.
-  - **L3** contract: every planned call site must be matched to a real patched call and checked (SDK signature, `Unpack[TypedDict]`, OpenAPI request schema). A missed or unmatched site fails closed to a Guided Issue. Recorded HTTP from the sandbox is extra evidence and only counts for a call it can be linked to.
-  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now.
+  - **L3** contract. Anything it cannot prove fails closed to a Guided Issue:
+    - Every planned call is matched one to one to a patched call by its position, and checked against the SDK signature, `Unpack[TypedDict]` and the OpenAPI request schema. Positional arguments and dicts passed to the call are checked too.
+    - A name such as `client` only counts as the SDK client if it provably is one in that scope.
+    - Old usage outside the plan is reported: old response access, `AsyncOpenAI` calls, old parameters, and calls that still need a `stripe.api_key` or `openai.api_key` the patch removes.
+    - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
+    - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one only counts for a planned call if no other call could have sent it. If the recorder breaks, the run prints a warning and the recordings cover nothing.
+  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now, with or without `--full-verify`.
 - The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
 
 Not built yet:
@@ -114,7 +119,14 @@ Not built yet:
 - **The evals runner** (`.patchwright/evals.yaml`): the eval hook is reported as `UNVERIFIED` for model swaps.
 - **Live Stripe/OpenAI sandbox checks** in L3.
 - **`patchwright verify --run <id>`**: a run folder does not yet save enough to re-run verification, so this command is a stub.
+- **`patchwright bench`** (`run` and `select-local`): both commands only print that they are not implemented.
 - Container packaging (`ghcr.io`) and the composite GitHub Action.
+
+### Known Problems
+- **One run at a time per repo.** Two runs on the same repo and spec share a worktree folder and break each other ([details](./docs/bugs/worktree-collision.md)).
+- **Async HTTP is not recorded.** The recorder sees `requests` and sync `httpx` only. Async calls still get the other L3 checks.
+- **The patch engine rewrites `r["x"]` by variable name for a whole file** ([details](./docs/bugs/response-access-rewrite.md)). L3 blocks the wrong ones.
+- **Some correct code is blocked** because L3 cannot prove it, for example a client returned by a factory function (`client = make_client()`).
 
 ### Explicit v1 Limitations
 - **Python only** in v1 (TypeScript/Node via `tree-sitter` is reserved for v2 behind `LanguageAdapter`).
