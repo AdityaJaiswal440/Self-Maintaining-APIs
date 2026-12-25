@@ -17,9 +17,9 @@ The numbers come from the full review; the missing ones are already fixed here.
 | 10 | A function with two callers gets a confidence of 0.40 | Correct code is blocked | PR |
 
 The fixes for 1, 2, 3, 5, 7, 9 and 10 were tested together in a copy of this branch, with openai
-3.76.1 and stripe 17.2.0. All 661 tests pass without changes, and the 17 dev cases end as they do
-today. After a change in `rules/`, run `patchwright registry build`. The complete patch is not in
-this repo; ask for `teammate_fixes.diff`.
+3.76.1 and stripe 17.2.0. The whole test suite passes without changes, and the 17 dev cases end as
+they do today. After a change in `rules/`, run `patchwright registry build`. The complete patch is
+not in this repo; ask for `teammate_fixes.diff`.
 
 ## 1. The PR does not say that the SDK must be upgraded
 
@@ -109,8 +109,8 @@ The `Idempotency-Key` header is gone and the key is sent as a customer field, so
 creates a second customer. `stripe_account` and `api_key` get lost in the same way, and the customer
 is created in the wrong account.
 
-L3 now stops these three with a Guided Issue. Other options, such as `stripe_version`, still get a
-PR.
+L3 now stops these three, and `stripe_version`, with a Guided Issue. Other options, such as
+`stripe_context` and `max_network_retries`, still get a PR.
 
 **Tested fix:** put the options into their own argument, as in Stripe's
 [migration guide](https://github.com/stripe/stripe-python/wiki/Migration-guide-for-v8-%28StripeClient%29).
@@ -238,9 +238,8 @@ Stripe [removed `charges` in version 2022-11-15](https://docs.stripe.com/changel
 so the last line breaks. No layer looks at this, and the run ends with a normal PR. This was not run
 against the real Stripe API.
 
-**Tested fix:** `nondeterministic_behavior: true` in line 41 turns these PRs into drafts. All 661
-tests pass, but it contradicts `expected_pr_draft: false` in
-`evals/fixtures/dev/S04/expected.yaml:5`.
+**Tested fix:** `nondeterministic_behavior: true` in line 41 turns these PRs into drafts. All tests
+pass, but it contradicts `expected_pr_draft: false` in `evals/fixtures/dev/S04/expected.yaml:5`.
 
 ## 9. The request schemas know too few parameters
 
@@ -326,8 +325,6 @@ fail (L2).
 
 - L1 and L3 skip files with a name like a test. An old `openai.ChatCompletion.acreate` in
   `ab_test.py` stays.
-- L1 ignores the `pyright` rule `reportReturnType`. A FastAPI route with `-> dict` that returns the
-  raw OpenAI response gives a 500.
 - An OpenAI message object that is stored in the Flask `session` gives a 500, because it cannot be
   saved as JSON.
 - L3 does not check how Stripe responses are used. `jsonify(customer)` gives a 500 with the new SDK,
@@ -343,9 +340,10 @@ fail (L2).
 - If the setup, L1 or L2 fails, the command often prints nothing (`src/patchwright/cli.py:320-363`).
   After an L2 failure, `report.md` does not give the reason either.
 - Every repo without pytest gets the warning "the recorder plugin never started".
-- Tests that skip themselves when `OPENAI_API_KEY` is missing now run, because the sandbox sets a
-  dummy key. They fail without a network, before and after the patch. L2 then says `BASE_BROKEN` and
-  compares nothing.
+- If the patched tests need `OPENAI_API_KEY`, L2 runs them once more with a dummy key. The recorder
+  does not get that key, so for these repos it prints a warning and records nothing. With the current
+  SDK the dummy key is enough to create a client, but not to send a request. A test that sends one to
+  a fake server therefore still fails, and the patch is blocked.
 - The PR text names `patchwright verify --run`, which is only a stub
   (`src/patchwright/delivery/templates/pr_body.md.j2:33`).
 
