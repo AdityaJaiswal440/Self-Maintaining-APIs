@@ -54,9 +54,13 @@ IGNORED_PYRIGHT_RULES = {
 }
 # Not noise: the value itself is a response, given to code that needs a dict or text. Lists of
 # messages are fine, because the SDK accepts its own message objects in them.
+RESPONSE = r"\b(ChatCompletion(Message)?|Choice|CompletionUsage)\b"
 RESPONSE_ARGUMENT = re.compile(
-    r'Argument of type "(?!list\[)[^"]*\b(ChatCompletion(Message)?|Choice|CompletionUsage)\b'
-    r'(?!.*in function "(append|insert)")'
+    rf'Argument of type "(?!list\[)[^"]*{RESPONSE}(?!.*in function "(append|insert)")'
+)
+# The same for `return`, but only if the value itself is a response, not a dict or list holding one.
+RESPONSE_RETURNED = re.compile(
+    rf'Type "([^"]*\| )?{RESPONSE}(?![^"\[]*\])[^"]*" is not assignable to return type'
 )
 TIMEOUT_SECONDS = 600
 
@@ -175,6 +179,7 @@ def pyright_findings(repo: Path, files: list[str], python: Path) -> list[Finding
         and (
             item.get("rule") not in IGNORED_PYRIGHT_RULES
             or RESPONSE_ARGUMENT.match(item["message"])
+            or RESPONSE_RETURNED.match(item["message"])
         )
     ]
 

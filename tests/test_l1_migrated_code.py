@@ -49,6 +49,17 @@ PATTERNS = {
         f'    r = {CREATE.format("messages")}\n    answer = r["choices"][0]["message"]\n'
         f"    messages.append(answer)\n    return {CREATE.format('messages + [answer]')}\n"
     ),
+    "content returned as text": (
+        f'def ask(q: str) -> str:\n    r = {CALL}\n    return r["choices"][0]["message"]["content"]\n'
+    ),
+    "dict built from the content": (
+        f"def ask(q: str) -> dict[str, str]:\n    r = {CALL}\n"
+        '    return {"answer": r["choices"][0]["message"]["content"]}\n'
+    ),
+    "history returned with the answer": (
+        f'def ask(q: str) -> list[dict[str, str]]:\n    r = {CALL}\n'
+        '    return [{"role": "user", "content": q}, r["choices"][0]["message"]]\n'
+    ),
 }
 # A Flask view or a pydantic field typed `dict` fails at runtime when it gets an SDK object.
 RESPONSE_AS_A_DICT = {
@@ -56,6 +67,13 @@ RESPONSE_AS_A_DICT = {
     "message": 'save(r["choices"][0]["message"])',
     "usage": 'save(r["usage"])',
     "view returning an error or the response": "route(view)",
+}
+# The same for a function with `-> dict`, for example a FastAPI route.
+RETURNED_AS_A_DICT = {
+    "response": "r",
+    "message": 'r["choices"][0]["message"]',
+    "usage": 'r["usage"]',
+    "error or response": '{"error": "empty"} if not q else r',
 }
 
 
@@ -153,6 +171,19 @@ def test_response_where_a_dict_is_needed_fails(
     result = l1_after_migration(app(tmp_path, body), old_openai_py, openai_py)
     assert not result.types.ok
     assert result.types.summary.count("reportArgumentType") == 1, result.types.summary
+
+
+@pytest.mark.parametrize("name", RETURNED_AS_A_DICT)
+def test_response_returned_as_a_dict_fails(
+    name: str,
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    body = f"def ask(q: str) -> dict:\n    r = {CALL}\n    return {RETURNED_AS_A_DICT[name]}\n"
+    result = l1_after_migration(app(tmp_path, body), old_openai_py, openai_py)
+    assert not result.types.ok
+    assert result.types.summary.count("reportReturnType") == 1, result.types.summary
 
 
 def test_type_check_skips_test_files_but_not_the_code_they_test(
