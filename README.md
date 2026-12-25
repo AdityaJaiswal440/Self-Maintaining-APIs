@@ -82,7 +82,7 @@ See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, i
 
 ## Benchmark & Evaluation Design (Target Proof Bar)
 
-Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
+Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`; `O08–O10` are not written yet)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
 | Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
 |---|---|---|---|
@@ -104,7 +104,7 @@ Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
 - **Verification, all three layers** (`patchwright run --dry-run --full-verify`):
   - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan. Test files are not type-checked (L2 runs them), and type findings that only say a value may be `None` or is loosely typed are ignored. A failure is explained in `report.md` and `l1_result.json`.
   - **L2** behavioral: pytest in a hardened `--network none` Docker sandbox (base vs patched) with `StaleMockDiagnosis`, and a repair retry for stale mocks.
-  - **L3** contract. Anything it cannot prove fails closed to a Guided Issue:
+  - **L3** contract. A planned call that it cannot check fails closed to a Guided Issue. Some wrong code still gets a PR ([known gaps](./docs/bugs/final-review.md)):
     - Every planned call is matched one to one to a patched call by its position, and checked against the SDK signature, `Unpack[TypedDict]` and the OpenAPI request schema. Positional arguments and dicts passed to the call are checked too.
     - A name such as `client` only counts as the SDK client if it provably is one in that scope.
     - Old usage outside the plan is reported: old response access, `AsyncOpenAI` calls, old parameters, and calls that still need a `stripe.api_key` or `openai.api_key` the patch removes.
@@ -124,7 +124,7 @@ Not built yet:
 
 ### Known Problems
 - **One run at a time per repo.** Two runs on the same repo and spec share a worktree folder and break each other ([details](./docs/bugs/worktree-collision.md)).
-- **Async HTTP is not recorded.** The recorder sees `requests` and sync `httpx` only. Async calls still get the other L3 checks.
+- **Not all HTTP is recorded.** The recorder sees `requests` and sync `httpx` only. It misses async calls and the current OpenAI SDK, which uses `httpx2`, and prints no warning for them. These calls still get the other L3 checks.
 - **The patch engine rewrites `r["x"]` by variable name for a whole file** ([details](./docs/bugs/response-access-rewrite.md)). L3 blocks the wrong ones.
 - **Some correct code is blocked** because L3 cannot prove it, for example a client returned by a factory function (`client = make_client()`).
 
@@ -151,8 +151,11 @@ uv run patchwright run --repo path/to/repo --specs stripe-invoice-billing-rename
   --dry-run --full-verify
 ```
 
-The run folder (`runs/<run-id>/`) gets `verification_report.json`, plus `pr_body.md` when
-verification passes or `issue_body.md` (a Guided Issue) when it does not.
+The run folder (`runs/<run-id>/`) always gets `report.md`. It also gets `pr_body.md` when
+verification passes, or `issue_body.md` (a Guided Issue) when the blast-radius gate or L3 stops the
+change. If the engine makes no patch, or the setup, L1 or L2 fails, the command exits with 1. It then
+writes a Guided Issue only if L1 failed and old usage is left outside the plan. L3 adds
+`verification_report.json`.
 
 ---
 
