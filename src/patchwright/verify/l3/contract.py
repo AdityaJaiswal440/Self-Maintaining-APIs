@@ -132,7 +132,9 @@ def run_l3(
 
         schema_check: ContractCheck | None = None
         if not probe.get("is_pin_ctor") and not probe.get("is_ctor"):
-            schema_check = _validate_payload_against_schema(cid, probe["payload"], spec)
+            schema_check = _validate_payload_against_schema(
+                cid, probe["payload"], spec, probe["params_keys"]
+            )
             if schema_check is not None:
                 checks.append(schema_check)
 

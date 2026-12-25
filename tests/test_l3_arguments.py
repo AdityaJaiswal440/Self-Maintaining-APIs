@@ -8,6 +8,7 @@ import pytest
 
 from patchwright.verify.l3 import L3Result, run_l3
 from tests.test_l3_hardening import (
+    INVOICE,
     STRIPE_CLIENT,
     assert_accounted,
     load_spec,
@@ -53,6 +54,10 @@ def check(tmp_path: Path, python: Path, body: str) -> L3Result:
         'params={"email": 17}',
         "params=dict(email=e, bogus=1)",
         "{e: 1}",
+        # In `params` these are sent to Stripe as data, and the option has no effect.
+        'params={"email": e, "idempotency_key": "k"}',
+        'params={"email": e, "stripe_account": "acct_1"}',
+        '{"email": e, "api_key": x}',
     ],
 )
 def test_bad_or_unknown_arguments_fail(arguments: str, tmp_path: Path, stripe_py: Path) -> None:  # noqa: F811
@@ -108,3 +113,14 @@ def test_dict_built_before_the_call(
 ) -> None:
     result = check(tmp_path, stripe_py, f"{before}; {CALL.format(form)}")
     assert result.ok is ok, result.checks
+
+
+def test_request_options_are_allowed_as_keyword_arguments(tmp_path: Path, stripe_py: Path) -> None:  # noqa: F811
+    source = (
+        "import stripe\n\n\ndef m(c, k):\n    return stripe.Invoice.create(\n"
+        '        customer=c, billing="send_invoice", idempotency_key=k, stripe_account="acct_1", api_key=k\n'
+        "    )\n"
+    )
+    repo, plan = migrated_repo(tmp_path, INVOICE, {"b.py": source})
+    result = run_l3(spec=load_spec(INVOICE), plan=plan, patched_repo=repo, target_python=stripe_py)
+    assert plan.call_ids and result.ok, [c for c in result.checks if not c.ok]

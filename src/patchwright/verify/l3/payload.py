@@ -30,6 +30,9 @@ _SDK_TRANSPORT_KWARGS = frozenset(
         "options",
     }
 )
+# As keyword arguments these are options. Inside the `params` dict of a StripeClient call they are
+# sent to Stripe as data instead, and the SDK's own types do not catch that.
+_NOT_IN_PARAMS = frozenset({"api_key", "idempotency_key", "stripe_account"})
 
 
 def _placeholder_for_schema(prop_schema: dict[str, Any] | None) -> Any:
@@ -85,7 +88,12 @@ def _validate_payload_against_schema(
     call_id: str,
     payload: dict[str, tuple[Any, bool]],
     spec: ChangeSpec,
+    params_keys: list[str] | None = None,
 ) -> ContractCheck | None:
+    if misplaced := sorted(_NOT_IN_PARAMS & {*(params_keys or [])}):
+        detail = f"Request option(s) {misplaced} inside `params` are sent to Stripe as data"
+        return make_check(call_id, detail, method="openapi_request")
+
     delta = spec.contract_schema_delta
     if delta is None:
         return None
