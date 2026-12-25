@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from patchwright.verify.l1_static import L1Result, run_l1
+from patchwright.verify.l1_static import L1Result, pyright_findings, run_l1
 from tests.test_l3_hardening import (
     DEV,
     OPENAI_V1,
@@ -17,6 +17,7 @@ from tests.test_l3_hardening import (
     load_spec,
     migrate,
     openai_py,  # noqa: F401 - fixture
+    stripe_py,  # noqa: F401 - fixture
 )
 
 HEAD = 'import openai\n\nopenai.api_key = "k"\n\n\n'
@@ -185,3 +186,16 @@ def test_old_calls_in_every_file_that_uses_the_sdk_fail(
     result = l1_after_migration(base, old_openai_py, openai_py)
     found = {line.split(":")[0] for line in result.types.summary.splitlines()}
     assert found == {"search.py", "errors.py"}
+
+
+def test_stripe_error_classes_are_not_a_finding(tmp_path: Path, stripe_py: Path) -> None:  # noqa: F811
+    """`stripe.error` still works at runtime. Stripe only does not list it as a public name."""
+    code = (
+        "import stripe\n\n\ndef pay(amount: int):\n    try:\n"
+        '        return stripe.PaymentIntent.create(amount=amount, currency="usd")\n'
+        "    except stripe.error.CardError as error:\n        return error.user_message\n"
+    )
+    (tmp_path / "pay.py").write_text(code, encoding="utf-8")
+    assert pyright_findings(tmp_path, ["pay.py"], stripe_py) == []
+    check = [str(stripe_py), "-c", "import stripe; print(stripe.error.CardError)"]
+    subprocess.run(check, check=True, capture_output=True)

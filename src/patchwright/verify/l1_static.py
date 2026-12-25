@@ -50,6 +50,7 @@ IGNORED_PYRIGHT_RULES = {
     "reportOptionalSubscript",
     "reportOptionalIterable",
     "reportReturnType",
+    "reportPrivateImportUsage",  # the name exists, it is only not listed as public: stripe.error
 }
 # Not noise: the value itself is a response, given to code that needs a dict or text. Lists of
 # messages are fine, because the SDK accepts its own message objects in them.
