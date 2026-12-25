@@ -735,7 +735,7 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
 
 **L1 Static (fast, no repo code executed, runs against `target-venv`):**
 - `ruff check` on changed files only; compare to base-branch ruff output; **new findings ⇒ fail**.
-- `pyright` (fallback `mypy`) on changed files and their direct importers against `target-venv`; compare error counts to base; **any new error ⇒ fail**. Not counted: test files (L2 runs them) and the `pyright` rules `reportArgumentType`, `reportOptionalMemberAccess`, `reportOptionalSubscript`, `reportOptionalIterable`, `reportReturnType`, which fire on correct code migrated from an untyped SDK. Also a grep-level "no legacy symbols remain" check from the rule table (e.g. no `openai.ChatCompletion`).
+- `pyright` (fallback `mypy`) on changed files, their direct importers and every other file that imports the SDK, against `target-venv`; compare error counts to base; **any new error ⇒ fail**. Not counted: test files (L2 runs them) and the `pyright` rules `reportArgumentType`, `reportOptionalMemberAccess`, `reportOptionalSubscript`, `reportOptionalIterable`, `reportReturnType`, which fire on correct code migrated from an untyped SDK. Also a grep-level "no legacy symbols remain" check from the rule table (e.g. no `openai.ChatCompletion`).
 
 **L2 Sandboxed Behavioral (Dual Venv, Host-Sibling Sandbox):**
 - Run `pytest` on **base** inside `base-venv` and on **patched** inside `target-venv`, executed in a sibling container with host-visible paths:

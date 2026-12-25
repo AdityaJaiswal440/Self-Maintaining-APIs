@@ -296,6 +296,17 @@ def direct_importers(repo: Path, changed_files: list[str]) -> set[str]:
     return importers
 
 
+def sdk_importers(repo: Path, rules: list[CodemodRule]) -> set[str]:
+    """Files that import the SDK. They get the new version even if the patch does not touch them."""
+    sdks = {rule.match_symbol.split(".")[0] for rule in rules}
+    trees = ((file, parse(repo / file)) for file in python_files(repo))
+    return {
+        file
+        for file, tree in trees
+        if tree and any(name.split(".")[0] in sdks for name in imported_modules(tree, file))
+    }
+
+
 def dotted_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
     if isinstance(node, ast.Name):
         return aliases.get(node.id)
@@ -445,6 +456,7 @@ def run_l1(
         *changed,
         *direct_importers(base_repo, changed),
         *direct_importers(patched_repo, changed),
+        *sdk_importers(patched_repo, rules),
     }
     # Tests are not type-checked: L2 runs them, and mocks are rarely typed like the real SDK.
     typed_files = sorted(file for file in affected if not is_test_code(file))

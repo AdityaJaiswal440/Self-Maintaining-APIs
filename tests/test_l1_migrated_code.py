@@ -169,3 +169,19 @@ def test_type_check_skips_test_files_but_not_the_code_they_test(
     rename = ("app.py", "def gone():", "def renamed():")
     result = l1_after_migration(base, old_openai_py, openai_py, rename)
     assert {line.split(":")[0] for line in result.types.summary.splitlines()} == {"user.py"}
+
+
+def test_old_calls_in_every_file_that_uses_the_sdk_fail(
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    """No rule covers `openai.Embedding`, and these files have nothing to do with the changed one."""
+    search = "import openai\n\nopenai.Embedding.create(model='m', input='q')\n"
+    base = app(tmp_path, PATTERNS["messages in a variable"])
+    (base / "search.py").write_text(search, encoding="utf-8")
+    (base / "errors.py").write_text("from openai.error import Timeout\n", encoding="utf-8")
+    (base / "test_search.py").write_text(search, encoding="utf-8")
+    result = l1_after_migration(base, old_openai_py, openai_py)
+    found = {line.split(":")[0] for line in result.types.summary.splitlines()}
+    assert found == {"search.py", "errors.py"}
