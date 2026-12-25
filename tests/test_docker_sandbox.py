@@ -70,7 +70,7 @@ def test_every_documented_restriction_is_enforced(
         "--cap-drop": ["ALL"],
         "--security-opt": ["no-new-privileges"],
         "--user": ["10001:10001"],
-        "-e": ["PYTHONDONTWRITEBYTECODE=1", "OPENAI_API_KEY=sk-dummy"],
+        "-e": ["PYTHONDONTWRITEBYTECODE=1"],
     }
     assert {name: option(command, name) for name in expected} == expected
     assert "--read-only" in command and "--rm" in command

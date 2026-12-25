@@ -744,13 +744,13 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
     --tmpfs /tmp:rw,noexec,size=256m \
     --cpus 2 --memory 2g --memory-swap 2g --pids-limit 256 \
     --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 \
-    -e PYTHONDONTWRITEBYTECODE=1 -e OPENAI_API_KEY=sk-dummy \
+    -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$HOST_WORKTREE:/work:ro" \
     -v "$HOST_VENV:/venv:ro" \
     patchwright-sandbox timeout 300 /venv/bin/pytest -x -q \
       -o cache_dir=/tmp/pytest_cache -p patchwright_recorder
   ```
-  (Worktree mounted read-only; repos whose tests require writable cwd/SQLite files run over a disposable tmpfs/CoW copy of the worktree mounted at `/work` inside the container, keeping the host git worktree clean.)
+  (Worktree mounted read-only; repos whose tests require writable cwd/SQLite files run over a disposable tmpfs/CoW copy of the worktree mounted at `/work` inside the container, keeping the host git worktree clean. If base passes and the patched tests fail because `OPENAI_API_KEY` is missing, only the patched tests run once more, with a dummy key and a warning.)
 - If **base fails** ⇒ `l2_base_tests.status = BASE_BROKEN`, treated as *no behavioral signal* (cannot be used as evidence); L3 coverage becomes mandatory for **every** patched call site (`VERIFY_L2 --> VERIFY_L3: BASE_BROKEN`).
 - **Stale-mock detector (AST):** for each newly failing test in `l2_patched_tests`, parse the test file and look for (i) `assert_called_with/assert_called_once_with/call_args` referencing kwargs in the spec's old-kwarg set, (ii) `mock.patch` targets naming a removed symbol, (iii) fixture dicts with removed keys. Classification:
   - All newly failing tests have stale evidence **and** the pairing rule allowed rewriting ⇒ `STALE_MOCK`; the engine proposes the paired test patch (authorized via `TEST_MOCK` span), re-runs, and requires green.

@@ -1,6 +1,12 @@
-"""L2 coordination. Containers are replaced by scripted (exit code, output) pairs."""
+"""L2 coordination. Containers are replaced by scripted (exit code, output) pairs.
+
+Only the last tests use real containers, and are skipped without Docker.
+"""
 
 import json
+import shutil
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,7 +14,8 @@ import pytest
 from patchwright.schemas.models import AuthorizedSpan, MigrationResult, PatchRole, ToolStatus
 from patchwright.verify import docker_sandbox, l2
 from patchwright.verify.docker_sandbox import Execution, SandboxError, SandboxImage
-from patchwright.verify.env_prep import Environments, EnvPrepError
+from patchwright.verify.env_prep import Environments, EnvPrepError, create_sandbox_venv
+from tests.test_l3_hardening import OPENAI_V1, edit, load_spec, migrate
 from tests.test_stale_mock import ASSERTION_TEST, MOCK_LINE, pytest_output, spec_with
 from tests.verify_fixtures import make_migration
 
@@ -37,13 +44,23 @@ class FakeSandbox:
     def __init__(self, outcomes: dict[str, tuple[int, str] | Exception]) -> None:
         self.outcomes = outcomes
         self.runs: dict[str, tuple[Path, Path, bool]] = {}
+        self.with_key: list[str] = []
         self.test_files: dict[str, str] = {}
 
     def run_tests(
-        self, name: str, image: SandboxImage, repo: Path, venv: Path, log_dir: Path, writable: bool
+        self,
+        name: str,
+        image: SandboxImage,
+        repo: Path,
+        venv: Path,
+        log_dir: Path,
+        writable: bool,
+        extra_env: dict[str, str] | None = None,
     ) -> Execution:
         assert image == IMAGE
         self.runs[name] = (repo, venv, writable)
+        if extra_env:
+            self.with_key.append(name)
         if (repo / "test_chat.py").is_file():
             self.test_files[name] = (repo / "test_chat.py").read_text()
         outcome = self.outcomes[name]
@@ -228,3 +245,150 @@ def test_tests_that_write_to_the_repo_use_a_copy_on_both_sides(migration, monkey
     assert fake.runs["l2_patched"][2] is True
     assert any("disposable copy" in warning for warning in result.warnings)
     assert (migration.base_repo.parent / "run/l2/l2_base.log").read_text() == read_only[1]
+
+
+NO_KEY = (
+    2,
+    "E   openai.OpenAIError: Missing credentials. Please set the `OPENAI_API_KEY` or "
+    + "`OPENAI_ADMIN_KEY` environment variable.\n",
+)
+
+
+def test_patched_tests_that_need_a_key_are_rerun_once_with_a_dummy_key(
+    migration, monkeypatch
+) -> None:
+    result, fake = run(
+        migration, monkeypatch, l2_base=PASSED, l2_patched=NO_KEY, l2_patched_dummy_key=PASSED
+    )
+    assert result.status == "L2_PASS"
+    assert fake.with_key == ["l2_patched_dummy_key"]
+    assert any("dummy key" in warning for warning in result.warnings)
+
+
+def test_patched_tests_that_fail_with_the_dummy_key_too_are_blocked(migration, monkeypatch) -> None:
+    (migration.patched_repo / "test_chat.py").write_text("def test_ask():\n    ask()\n")
+    result, fake = run(
+        migration, monkeypatch, l2_base=PASSED, l2_patched=NO_KEY, l2_patched_dummy_key=BROKEN
+    )
+    assert (result.status, len(fake.runs)) == ("CODE_BROKEN", 3)
+
+
+def test_repaired_mocks_are_rerun_with_the_dummy_key_too(migration, monkeypatch) -> None:
+    outcomes = {"l2_patched": NO_KEY, "l2_patched_dummy_key": STALE, "l2_patched_rerun": PASSED}
+    result, fake = run(migration, monkeypatch, True, l2_base=PASSED, **outcomes)
+    assert result.status == "STALE_MOCK_RESOLVED"
+    assert fake.with_key == ["l2_patched_dummy_key", "l2_patched_rerun"]
+
+
+@pytest.mark.parametrize(
+    ("base", "patched"),
+    [((1, "1 failed"), NO_KEY), (PASSED, BROKEN), (PASSED, PASSED)],
+    ids=["broken base", "other failure", "no failure"],
+)
+def test_dummy_key_is_not_used_without_need(migration, monkeypatch, base, patched) -> None:
+    _, fake = run(migration, monkeypatch, l2_base=base, l2_patched=patched)
+    assert list(fake.runs) == ["l2_base", "l2_patched"]
+
+
+# ---------- real containers ----------
+CHAT = """import os
+
+import openai
+
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+
+def build_messages(question):
+    return [{"role": "user", "content": question.strip()}]
+
+
+def ask(question):
+    response = openai.ChatCompletion.create(model="gpt-4o", messages=build_messages(question))
+    return response["choices"][0]["message"]["content"]
+"""
+TESTS = """import os
+
+import pytest
+
+from chat import ask, build_messages
+
+
+def test_messages():
+    assert build_messages(" hi ") == [{"role": "user", "content": "hi"}]
+"""
+LIVE_TEST = """
+
+@pytest.mark.skipif(not os.getenv("OPENAI_API_KEY"), reason="needs a real key")
+def test_live():
+    assert ask("Say hi")
+"""
+
+
+@pytest.fixture(scope="module")
+def sandbox_venvs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    try:
+        image = docker_sandbox.find_image()
+    except (SandboxError, OSError) as exc:
+        pytest.skip(f"Docker or the patchwright-sandbox:1 image is not available: {exc}")
+    root = tmp_path_factory.mktemp("l2-venvs")
+    venvs = {}
+    for version in ("0.28.1", "1.55.3", "3.76.1"):
+        requirements = root / f"{version}.txt"
+        requirements.write_text(f"openai=={version}\npytest==8.3.5\n")
+        venvs[version] = create_sandbox_venv(
+            root / version, requirements, image.python_version, image.uv_platform,
+            ("openai", version), Path(sys.executable), root, root / "install.log",
+        )  # fmt: skip
+    return venvs
+
+
+def run_in_docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    venvs: dict[str, Path],
+    tests: str,
+    *edits: tuple[str, str],
+    version: str = "3.76.1",
+) -> l2.L2Result:
+    """The real L2 on a small repo that the real engine migrated. The client is made at import."""
+    base, patched, run_dir = tmp_path / "base", tmp_path / "patched", tmp_path / "run"
+    base.mkdir()
+    run_dir.mkdir()
+    (base / "chat.py").write_text(CHAT)
+    (base / "test_chat.py").write_text(tests)
+    shutil.copytree(base, patched)
+    spec = load_spec(OPENAI_V1)
+    plan = migrate(patched, spec)
+    for before, after in edits:
+        edit(patched, "chat.py", before, after)
+    monkeypatch.setattr(l2, "create_sandbox_venv", lambda *args: venvs[args[4][1]])
+    envs = replace(ENVS, target_sdk_resolved=version)
+    return l2.run_l2(base, patched, envs, spec, plan, run_dir)
+
+
+@pytest.mark.parametrize("version", ["1.55.3", "3.76.1"])
+def test_repo_with_a_live_test_is_compared_in_docker(
+    tmp_path, monkeypatch, sandbox_venvs, version
+) -> None:
+    result = run_in_docker(tmp_path, monkeypatch, sandbox_venvs, TESTS + LIVE_TEST, version=version)
+    assert result.status == "L2_PASS", result
+    # The live test is skipped on both sides, so the same tests are compared.
+    assert "1 passed, 1 skipped" in result.base_tests.summary
+    assert "1 passed, 1 skipped" in result.patched_tests.summary
+
+
+def test_broken_patch_in_a_repo_with_a_live_test_is_blocked_in_docker(
+    tmp_path, monkeypatch, sandbox_venvs
+) -> None:
+    broken = ("question.strip()", "question")
+    result = run_in_docker(tmp_path, monkeypatch, sandbox_venvs, TESTS + LIVE_TEST, broken)
+    assert result.status == "CODE_BROKEN", result
+    assert "test_messages" in result.patched_tests.summary
+
+
+def test_repo_that_needs_the_dummy_key_passes_in_docker(
+    tmp_path, monkeypatch, sandbox_venvs
+) -> None:
+    result = run_in_docker(tmp_path, monkeypatch, sandbox_venvs, TESTS)
+    assert result.status == "L2_PASS", result
+    assert any("dummy key" in warning for warning in result.warnings)

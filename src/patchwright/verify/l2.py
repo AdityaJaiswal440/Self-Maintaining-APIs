@@ -4,6 +4,7 @@ A green L2 is not permission to open a PR; L3 must still cover every patched cal
 """
 
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -31,6 +32,12 @@ READ_ONLY_ERRORS = (
     "attempt to write a readonly database",
     "unable to open database file",
 )
+# What the OpenAI SDK says when a client is created without a key.
+MISSING_KEY_ERROR = re.compile(r"OPENAI_API_KEY\b.* environment variable")
+# Enough to create a client, but not to send a request: older SDK versions accept an empty key,
+# newer ones the admin key. OPENAI_API_KEY stays empty so that tests which skip themselves
+# without a key are still skipped.
+DUMMY_KEY = {"OPENAI_API_KEY": "", "OPENAI_ADMIN_KEY": "sk-dummy"}
 
 SKIPPED = ToolResult(tool="pytest", status=ToolStatus.SKIPPED, ok=False, summary="Not run")
 
@@ -73,12 +80,15 @@ class L2Run:
         self.log_dir = log_dir
         self.executions: list[Execution] = []
         self.warnings: list[str] = []
+        self.extra_env: dict[str, str] = {}
         self.results: dict[str, Any] = {}  # L2Result fields known so far
 
     def execute(
         self, name: str, image: SandboxImage, repo: Path, venv: Path, writable: bool
     ) -> tuple[Execution, str]:
-        execution = docker_sandbox.run_tests(name, image, repo, venv, self.log_dir, writable)
+        execution = docker_sandbox.run_tests(
+            name, image, repo, venv, self.log_dir, writable, extra_env=self.extra_env
+        )
         self.executions.append(execution)
         return execution, docker_sandbox.read_output(Path(execution.log_path))
 
@@ -170,6 +180,18 @@ def run_base_tests(
     return execution, output
 
 
+def run_patched_tests(
+    run: L2Run, image: SandboxImage, repo: Path, venv: Path, writable: bool, base_ok: bool
+) -> tuple[Execution, str]:
+    """Run the patched tests, retrying once with a dummy key if the new client needs a key."""
+    execution, output = run.execute("l2_patched", image, repo, venv, writable)
+    if base_ok and execution.exit_code != 0 and MISSING_KEY_ERROR.search(output):
+        run.warnings.append("The patched code needs OPENAI_API_KEY, so it ran with a dummy key")
+        run.extra_env = DUMMY_KEY  # also for the rerun with repaired mocks
+        return run.execute("l2_patched_dummy_key", image, repo, venv, writable)
+    return execution, output
+
+
 def diagnose_patched(
     patched_repo: Path, base: ToolResult, patched: ToolResult, output: str, spec: ChangeSpec
 ) -> StaleMockDiagnosis:
@@ -232,7 +254,9 @@ def run_l2(
         base = run.results["base_tests"] = make_base_result(execution, output)
 
         writable = execution.writable_copy  # both sides must run under the same conditions
-        execution, output = run.execute("l2_patched", image, patched_repo, target_venv, writable)
+        execution, output = run_patched_tests(
+            run, image, patched_repo, target_venv, writable, base.ok
+        )
         patched = make_patched_result(execution, output, base.ok)
         run.results["patched_tests"] = patched
 
