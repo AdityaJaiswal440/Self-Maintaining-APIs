@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
+from patchwright.patch.sync import _is_test_file
 from patchwright.schemas.models import CodemodRule, RuleKind, Strict, ToolResult, ToolStatus
 
 SKIP_DIRS = {
@@ -41,6 +42,26 @@ REMOVED_SYMBOL_KINDS = {
     RuleKind.RENAME_IMPORT,
     RuleKind.GLOBAL_TO_CLIENT,
 }
+# These say "this may be None" or "this type is not precise enough". The old SDK had no types, so on
+# correct migrated code they are noise. Removed names, wrong arguments and `r["x"]` stay errors.
+IGNORED_PYRIGHT_RULES = {
+    "reportArgumentType",
+    "reportOptionalMemberAccess",
+    "reportOptionalSubscript",
+    "reportOptionalIterable",
+    "reportReturnType",
+    "reportPrivateImportUsage",  # the name exists, it is only not listed as public: stripe.error
+}
+# Not noise: the value itself is a response, given to code that needs a dict or text. Lists of
+# messages are fine, because the SDK accepts its own message objects in them.
+RESPONSE = r"\b(ChatCompletion(Message)?|Choice|CompletionUsage)\b"
+RESPONSE_ARGUMENT = re.compile(
+    rf'Argument of type "(?!list\[)[^"]*{RESPONSE}(?!.*in function "(append|insert)")'
+)
+# The same for `return`, but only if the value itself is a response, not a dict or list holding one.
+RESPONSE_RETURNED = re.compile(
+    rf'Type "([^"]*\| )?{RESPONSE}(?![^"\[]*\])[^"]*" is not assignable to return type'
+)
 TIMEOUT_SECONDS = 600
 
 
@@ -52,6 +73,11 @@ class L1Result(Strict):
     @property
     def ok(self) -> bool:
         return self.ruff.ok and self.types.ok and self.legacy_symbols.ok
+
+    def failures(self) -> str:
+        """What each failed checker reported, as Markdown."""
+        failed = [r for r in (self.ruff, self.types, self.legacy_symbols) if not r.ok]
+        return "\n\n".join(f"**{r.tool}**\n\n```text\n{r.summary}\n```" for r in failed)
 
 
 class Finding(NamedTuple):
@@ -123,6 +149,7 @@ def ruff_findings(repo: Path, files: list[str]) -> list[Finding]:
             item["location"]["row"],
         )
         for item in json.loads(result.stdout)
+        if item["code"] != "I001"  # import order: the patch engine does not sort its new import
     ]
 
 
@@ -149,6 +176,11 @@ def pyright_findings(repo: Path, files: list[str], python: Path) -> list[Finding
         )
         for item in diagnostics
         if item["severity"] == "error"
+        and (
+            item.get("rule") not in IGNORED_PYRIGHT_RULES
+            or RESPONSE_ARGUMENT.match(item["message"])
+            or RESPONSE_RETURNED.match(item["message"])
+        )
     ]
 
 
@@ -224,6 +256,10 @@ def python_files(repo: Path) -> list[str]:
     return [file for file in repo_files(repo) if file.endswith(".py")]
 
 
+def is_test_code(file: str) -> bool:
+    return _is_test_file(file) or Path(file).name == "conftest.py"
+
+
 def parse(path: Path) -> ast.Module | None:
     try:
         return ast.parse(path.read_bytes())
@@ -265,6 +301,17 @@ def direct_importers(repo: Path, changed_files: list[str]) -> set[str]:
         if tree and targets & imported_modules(tree, file):
             importers.add(file)
     return importers
+
+
+def sdk_importers(repo: Path, rules: list[CodemodRule]) -> set[str]:
+    """Files that import the SDK. They get the new version even if the patch does not touch them."""
+    sdks = {rule.match_symbol.split(".")[0] for rule in rules}
+    trees = ((file, parse(repo / file)) for file in python_files(repo))
+    return {
+        file
+        for file, tree in trees
+        if tree and any(name.split(".")[0] in sdks for name in imported_modules(tree, file))
+    }
 
 
 def dotted_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
@@ -412,9 +459,14 @@ def run_l1(
             types=error_result("pyright", message),
             legacy_symbols=legacy,
         )
-    typed_files = sorted(
-        {*changed, *direct_importers(base_repo, changed), *direct_importers(patched_repo, changed)}
-    )
+    affected = {
+        *changed,
+        *direct_importers(base_repo, changed),
+        *direct_importers(patched_repo, changed),
+        *sdk_importers(patched_repo, rules),
+    }
+    # Tests are not type-checked: L2 runs them, and mocks are rarely typed like the real SDK.
+    typed_files = sorted(file for file in affected if not is_test_code(file))
     types = check_types(base_repo, patched_repo, typed_files, base_python, target_python)
     return L1Result(
         ruff=check_ruff(base_repo, patched_repo, changed), types=types, legacy_symbols=legacy

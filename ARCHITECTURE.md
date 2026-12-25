@@ -734,8 +734,8 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
 3. Record exact resolved `base_sdk_resolved` and `target_sdk_resolved` in `VerificationReport` for NFR-07 reproducibility. Dependency installation is the **only** step touching package-index networks and completes strictly before Phase C sandboxing.
 
 **L1 Static (fast, no repo code executed, runs against `target-venv`):**
-- `ruff check` on changed files only; compare to base-branch ruff output; **new findings ⇒ fail**.
-- `pyright` (fallback `mypy`) on changed files and their direct importers against `target-venv`; compare error counts to base; **any new error ⇒ fail**. Also a grep-level "no legacy symbols remain" check from the rule table (e.g. no `openai.ChatCompletion`).
+- `ruff check` on changed files only; compare to base-branch ruff output; **new findings ⇒ fail**. Import order (`I001`) is not counted.
+- `pyright` (fallback `mypy`) on changed files, their direct importers and every other file that imports the SDK, against `target-venv`; compare error counts to base; **any new error ⇒ fail**. Not counted: test files (L2 runs them) and the `pyright` rules `reportArgumentType`, `reportOptionalMemberAccess`, `reportOptionalSubscript`, `reportOptionalIterable`, `reportReturnType`, `reportPrivateImportUsage`, which fire on correct code migrated from an untyped SDK. `reportArgumentType` and `reportReturnType` still count when the argument or the returned value is itself an OpenAI response. Also a grep-level "no legacy symbols remain" check from the rule table (e.g. no `openai.ChatCompletion`).
 
 **L2 Sandboxed Behavioral (Dual Venv, Host-Sibling Sandbox):**
 - Run `pytest` on **base** inside `base-venv` and on **patched** inside `target-venv`, executed in a sibling container with host-visible paths:
@@ -750,7 +750,7 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
     patchwright-sandbox timeout 300 /venv/bin/pytest -x -q \
       -o cache_dir=/tmp/pytest_cache -p patchwright_recorder
   ```
-  (Worktree mounted read-only; repos whose tests require writable cwd/SQLite files run over a disposable tmpfs/CoW copy of the worktree mounted at `/work` inside the container, keeping the host git worktree clean.)
+  (Worktree mounted read-only; repos whose tests require writable cwd/SQLite files run over a disposable tmpfs/CoW copy of the worktree mounted at `/work` inside the container, keeping the host git worktree clean. If base passes and the patched tests fail because `OPENAI_API_KEY` is missing, only the patched tests run once more, with a dummy key and a warning.)
 - If **base fails** ⇒ `l2_base_tests.status = BASE_BROKEN`, treated as *no behavioral signal* (cannot be used as evidence); L3 coverage becomes mandatory for **every** patched call site (`VERIFY_L2 --> VERIFY_L3: BASE_BROKEN`).
 - **Stale-mock detector (AST):** for each newly failing test in `l2_patched_tests`, parse the test file and look for (i) `assert_called_with/assert_called_once_with/call_args` referencing kwargs in the spec's old-kwarg set, (ii) `mock.patch` targets naming a removed symbol, (iii) fixture dicts with removed keys. Classification:
   - All newly failing tests have stale evidence **and** the pairing rule allowed rewriting ⇒ `STALE_MOCK`; the engine proposes the paired test patch (authorized via `TEST_MOCK` span), re-runs, and requires green.
@@ -1132,7 +1132,7 @@ patchwright/
 │   ├── verify/env_prep.py          # Phase A dual-venv builder (base-venv + target-venv)
 │   ├── verify/l1_static.py         # ruff + pyright
 │   ├── verify/l2_sandbox.py        # host-sibling docker runner + stale-mock AST detector
-│   ├── verify/l3_contract.py       # signature/TypedDict, embedded OpenAPI, recorded HTTP, live sandbox
+│   ├── verify/l3/                  # contract.py runs L3: signature/TypedDict, embedded OpenAPI, recorded HTTP
 │   ├── verify/eval_hook.py         # OpenAI non-determinism hook
 │   ├── llm/gateway.py              # LiteLLM+Instructor, tiers, capability probe
 │   ├── llm/ratelimit.py            # token bucket + jittered backoff

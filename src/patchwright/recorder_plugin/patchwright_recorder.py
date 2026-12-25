@@ -7,14 +7,17 @@ import os
 from functools import wraps
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 _TARGET_HOSTS = ("api.openai.com", "api.stripe.com")
 _SECRET_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
 
 
 def _is_target_url(url: str) -> bool:
-    return any(host in url for host in _TARGET_HOSTS)
+    try:
+        return urlsplit(url).hostname in _TARGET_HOSTS
+    except ValueError:
+        return False
 
 
 def _scrub_headers(headers: dict[str, Any] | None) -> dict[str, str]:
@@ -53,6 +56,14 @@ def _decode_body(body: Any, content_type: str = "") -> Any:
     return {"_raw": stripped}
 
 
+def _body_encoding(body: Any, content_type: str = "") -> str:
+    """"json" if the body was sent as JSON, else "form" (where every value is text)."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    looks_like_json = isinstance(body, str) and body.lstrip().startswith("{")
+    return "json" if looks_like_json or "json" in content_type.lower() else "form"
+
+
 def _canned_payload_for(url: str) -> dict[str, Any]:
     if "api.openai.com" in url:
         return {
@@ -82,6 +93,11 @@ def _record_entry(out_path: str, entry: dict[str, Any]) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def started_marker(jsonl_path: Path) -> Path:
+    """File the plugin writes once its hooks are active. Without it, "no traffic" means nothing."""
+    return jsonl_path.with_name(jsonl_path.name + ".started")
 
 
 def read_recorded_requests(jsonl_path: Path) -> list[dict[str, Any]]:
@@ -131,6 +147,9 @@ def pytest_configure(config: Any) -> None:
                         "url": str(url),
                         "headers": _scrub_headers(headers if isinstance(headers, dict) else {}),
                         "body": body_obj,
+                        "encoding": "json"
+                        if kwargs.get("json") is not None
+                        else _body_encoding(kwargs.get("data"), ct),
                     },
                 )
                 resp = requests.Response()
@@ -167,6 +186,9 @@ def pytest_configure(config: Any) -> None:
                         "url": url_str,
                         "headers": _scrub_headers(hdrs),
                         "body": body_obj,
+                        "encoding": _body_encoding(
+                            request.content, str(hdrs.get("content-type", ""))
+                        ),
                     },
                 )
                 return httpx.Response(
@@ -182,6 +204,9 @@ def pytest_configure(config: Any) -> None:
         pass
 
     config._patchwright_recorder_restores = restore_callbacks
+    marker = started_marker(Path(out_path))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("started\n", encoding="utf-8")
 
 
 def pytest_unconfigure(config: Any) -> None:
