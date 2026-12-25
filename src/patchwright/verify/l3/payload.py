@@ -32,7 +32,7 @@ _SDK_TRANSPORT_KWARGS = frozenset(
 )
 # As keyword arguments these are options. Inside the `params` dict of a StripeClient call they are
 # sent to Stripe as data instead, and the SDK's own types do not catch that.
-_NOT_IN_PARAMS = frozenset({"api_key", "idempotency_key", "stripe_account"})
+_NOT_IN_PARAMS = frozenset({"api_key", "idempotency_key", "stripe_account", "stripe_version"})
 
 
 def _placeholder_for_schema(prop_schema: dict[str, Any] | None) -> Any:
