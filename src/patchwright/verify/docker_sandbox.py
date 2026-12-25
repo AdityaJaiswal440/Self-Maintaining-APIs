@@ -127,6 +127,8 @@ def build_command(
     source = "/src" if writable_copy else "/work"
     command = ["docker", "run", "--rm", "--pull", "never", "--name", container, *RESTRICTIONS]
     command += ["-e", "PYTHONDONTWRITEBYTECODE=1", "--workdir", "/work"]
+    # Without a key, code that creates `OpenAI()` at import cannot even be loaded.
+    command += ["-e", "OPENAI_API_KEY=sk-dummy"]
     for key, value in sorted((extra_env or {}).items()):
         command += ["-e", f"{key}={value}"]
     command += read_only_mount(repo, source) + hide_credentials(repo, source, empty_file)

@@ -744,7 +744,7 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
     --tmpfs /tmp:rw,noexec,size=256m \
     --cpus 2 --memory 2g --memory-swap 2g --pids-limit 256 \
     --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 \
-    -e PYTHONDONTWRITEBYTECODE=1 \
+    -e PYTHONDONTWRITEBYTECODE=1 -e OPENAI_API_KEY=sk-dummy \
     -v "$HOST_WORKTREE:/work:ro" \
     -v "$HOST_VENV:/venv:ro" \
     patchwright-sandbox timeout 300 /venv/bin/pytest -x -q \
