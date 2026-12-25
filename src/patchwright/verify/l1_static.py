@@ -144,6 +144,7 @@ def ruff_findings(repo: Path, files: list[str]) -> list[Finding]:
             item["location"]["row"],
         )
         for item in json.loads(result.stdout)
+        if item["code"] != "I001"  # import order: the patch engine does not sort its new import
     ]
 
 

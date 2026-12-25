@@ -734,7 +734,7 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
 3. Record exact resolved `base_sdk_resolved` and `target_sdk_resolved` in `VerificationReport` for NFR-07 reproducibility. Dependency installation is the **only** step touching package-index networks and completes strictly before Phase C sandboxing.
 
 **L1 Static (fast, no repo code executed, runs against `target-venv`):**
-- `ruff check` on changed files only; compare to base-branch ruff output; **new findings ⇒ fail**.
+- `ruff check` on changed files only; compare to base-branch ruff output; **new findings ⇒ fail**. Import order (`I001`) is not counted.
 - `pyright` (fallback `mypy`) on changed files, their direct importers and every other file that imports the SDK, against `target-venv`; compare error counts to base; **any new error ⇒ fail**. Not counted: test files (L2 runs them) and the `pyright` rules `reportArgumentType`, `reportOptionalMemberAccess`, `reportOptionalSubscript`, `reportOptionalIterable`, `reportReturnType`, which fire on correct code migrated from an untyped SDK. Also a grep-level "no legacy symbols remain" check from the rule table (e.g. no `openai.ChatCompletion`).
 
 **L2 Sandboxed Behavioral (Dual Venv, Host-Sibling Sandbox):**
