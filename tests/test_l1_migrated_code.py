@@ -39,6 +39,22 @@ PATTERNS = {
         f"            r = {CALL}\n            break\n        except Exception:\n"
         '            continue\n    return r["choices"][0]["message"]["content"]\n'
     ),
+    "content passed on as text": (
+        "def save(text: str) -> None:\n    print(text)\n\n\n"
+        f'def ask(q: str):\n    r = {CALL}\n    save(r["choices"][0]["message"]["content"])\n'
+    ),
+    "answer added to the messages": (
+        'def ask(q: str):\n    messages = [{"role": "user", "content": q}]\n'
+        f'    r = {CREATE.format("messages")}\n    answer = r["choices"][0]["message"]\n'
+        f"    messages.append(answer)\n    return {CREATE.format('messages + [answer]')}\n"
+    ),
+}
+# A Flask view or a pydantic field typed `dict` fails at runtime when it gets an SDK object.
+RESPONSE_AS_A_DICT = {
+    "response": "save(r)",
+    "message": 'save(r["choices"][0]["message"])',
+    "usage": 'save(r["usage"])',
+    "view returning an error or the response": "route(view)",
 }
 
 
@@ -118,6 +134,24 @@ def test_real_mistakes_still_fail(
     result = l1_after_migration(base, old_openai_py, openai_py, ("app.py", before, after))
     assert not result.types.ok
     assert rule in result.types.summary
+
+
+@pytest.mark.parametrize("name", RESPONSE_AS_A_DICT)
+def test_response_where_a_dict_is_needed_fails(
+    name: str,
+    tmp_path: Path,
+    old_openai_py: Path,
+    openai_py: Path,  # noqa: F811
+) -> None:
+    body = (
+        "from collections.abc import Callable\n\n\ndef save(data: dict) -> None:\n    print(data)\n\n\n"
+        "def route(view: Callable[[], dict]) -> None:\n    print(view())\n\n\n"
+        f"def ask(q: str):\n    r = {CALL}\n\n    def view():\n        if not q:\n"
+        f'            return {{"error": "empty"}}\n        return r\n\n    {RESPONSE_AS_A_DICT[name]}\n'
+    )
+    result = l1_after_migration(app(tmp_path, body), old_openai_py, openai_py)
+    assert not result.types.ok
+    assert result.types.summary.count("reportArgumentType") == 1, result.types.summary
 
 
 def test_type_check_skips_test_files_but_not_the_code_they_test(

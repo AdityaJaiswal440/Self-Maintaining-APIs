@@ -51,6 +51,12 @@ IGNORED_PYRIGHT_RULES = {
     "reportOptionalIterable",
     "reportReturnType",
 }
+# Not noise: the value itself is a response, given to code that needs a dict or text. Lists of
+# messages are fine, because the SDK accepts its own message objects in them.
+RESPONSE_ARGUMENT = re.compile(
+    r'Argument of type "(?!list\[)[^"]*\b(ChatCompletion(Message)?|Choice|CompletionUsage)\b'
+    r'(?!.*in function "(append|insert)")'
+)
 TIMEOUT_SECONDS = 600
 
 
@@ -163,7 +169,11 @@ def pyright_findings(repo: Path, files: list[str], python: Path) -> list[Finding
             item["range"]["start"]["line"] + 1,
         )
         for item in diagnostics
-        if item["severity"] == "error" and item.get("rule") not in IGNORED_PYRIGHT_RULES
+        if item["severity"] == "error"
+        and (
+            item.get("rule") not in IGNORED_PYRIGHT_RULES
+            or RESPONSE_ARGUMENT.match(item["message"])
+        )
     ]
 
 

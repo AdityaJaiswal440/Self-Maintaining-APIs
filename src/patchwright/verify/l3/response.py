@@ -42,7 +42,10 @@ _SAFE_BUILTINS = frozenset({
 _GROUPING_BUILTINS = frozenset({
     "list", "tuple", "set", "sorted", "enumerate", "zip", "reversed", "iter",
 })  # fmt: skip
-_NEEDS_DICT = frozenset({"dict", "json.dumps", "json.dump", "flask.jsonify", "jsonify"})
+_NEEDS_DICT = frozenset({
+    "dict", "json.dumps", "json.dump", "flask.jsonify", "jsonify",
+    "fastapi.responses.JSONResponse", "starlette.responses.JSONResponse", "django.http.JsonResponse",
+})  # fmt: skip
 _SAME_VALUE = frozenset({"copy.copy", "copy.deepcopy", "typing.cast"})
 
 

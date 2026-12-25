@@ -67,6 +67,21 @@ OLD_ACCESS_LEFT = {
         + HEAD
         + f"def ask(q):\n    r = {CREATE}\n    return json.dumps(r)\n"
     },
+    "fastapi-json-response": {
+        "app.py": "from fastapi.responses import JSONResponse\n"
+        + HEAD
+        + f"def ask(q):\n    r = {CREATE}\n    return JSONResponse(content=r)\n"
+    },
+    "starlette-json-response": {
+        "app.py": "from starlette.responses import JSONResponse\n"
+        + HEAD
+        + f'def ask(q):\n    r = {CREATE}\n    return JSONResponse({{"usage": r.usage}})\n'
+    },
+    "django-json-response": {
+        "app.py": "from django.http import JsonResponse\n"
+        + HEAD
+        + f"def ask(q):\n    r = {CREATE}\n    return JsonResponse(r)\n"
+    },
     "stored-on-self": {
         "app.py": HEAD
         + f"class Bot:\n    def ask(self, q):\n        self.last = {CREATE}\n\n"
@@ -139,6 +154,12 @@ NO_OLD_ACCESS = {
         + HEAD
         + f"def ask(q):\n    r = {CREATE}\n    logging.info('got %s', r)\n    print(r)\n"
         + '    return {"answer": r.choices[0].message.content}["answer"]\n'
+    },
+    "answer-in-a-json-response": {
+        "app.py": "from fastapi.responses import JSONResponse\n"
+        + HEAD
+        + f"def ask(q):\n    r = {CREATE}\n"
+        + '    return JSONResponse(content={"answer": r.choices[0].message.content})\n'
     },
     "unknown-callback-but-no-old-access-anywhere": {
         "app.py": HEAD + f"def ask(q, done):\n    done({CREATE})\n"
