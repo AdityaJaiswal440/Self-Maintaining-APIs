@@ -2,6 +2,7 @@
 
 **Why:** {{ spec.title }}. Severity: **{{ spec.severity.value }}**.{% if spec.sunset_date %} Sunset: **{{ spec.sunset_date }}**.{% endif %}
 **Scope:** {{ n_files }} file(s), {{ n_calls }} call site(s). Applicable because `{{ spec.sdk_package }}=={{ detected_version }}` ∈ `{{ spec.affected_sdk_range }}`.
+**SDK version:** this code needs `{{ spec.sdk_package }}{{ spec.target_sdk_range }}`. This PR does not change your pin, `{{ spec.sdk_package }}=={{ detected_version }}`.
 
 ### What changed
 | File | Role | Rule | Tier |

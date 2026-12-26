@@ -191,8 +191,11 @@ class _Run:
             self._function_reference(node)
 
     def _assign(self, target: ast.expr, value: ast.expr, stmt: ast.AST) -> None:
-        pairs = isinstance(target, ast.Tuple | ast.List) and isinstance(value, ast.Tuple | ast.List)
-        if pairs and len(target.elts) == len(value.elts):
+        if (
+            isinstance(target, ast.Tuple | ast.List)
+            and isinstance(value, ast.Tuple | ast.List)
+            and len(target.elts) == len(value.elts)
+        ):
             for sub_target, sub_value in zip(target.elts, value.elts, strict=True):
                 self._assign(sub_target, sub_value, stmt)
         else:
@@ -208,8 +211,9 @@ class _Run:
         if not isinstance(node, ast.Return):
             kinds = _MANY
         self._grow(self.returns, function, kinds)
-        decorators = getattr(function, "decorator_list", [])
-        if any("property" in ast.unparse(d) for d in decorators):
+        if isinstance(function, FunctionNode) and any(
+            "property" in ast.unparse(d) for d in function.decorator_list
+        ):
             self._grow(self.attributes, function.name, kinds)
 
     def _function_reference(self, node: ast.Name | ast.Attribute) -> None:
@@ -258,8 +262,11 @@ class _Run:
             if keyword.arg is None and OBJECT in kinds:
                 self._old(node)  # f(**response)
             given.append((keyword.arg, keyword.value, kinds))
-        is_dict_method = isinstance(node.func, ast.Attribute) and node.func.attr in _DICT_METHODS
-        if is_dict_method and OBJECT in self.kinds(node.func.value):
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in _DICT_METHODS
+            and OBJECT in self.kinds(node.func.value)
+        ):
             self._old(node)
         given = [entry for entry in given if entry[2]]
         if not given:
@@ -443,6 +450,7 @@ def _old_looking_access(rel: str, scopes: FileScopes) -> list[str]:
     places = []
     for node in ast.walk(scopes.tree):
         key: ast.expr | None = None
+        base: ast.expr | None = None
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
             key, base = node.slice, node.value
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -450,9 +458,9 @@ def _old_looking_access(rel: str, scopes: FileScopes) -> list[str]:
                 key, base = node.args[0], node.func.value
             elif node.func.attr == "to_dict_recursive":
                 places.append(f"{rel}:{node.lineno}: `{ast.unparse(node)[:80]}`")
-        if not isinstance(key, ast.Constant) or key.value not in RESPONSE_KEYS:
+        if not isinstance(key, ast.Constant) or key.value not in RESPONSE_KEYS or base is None:
             continue
-        if not _is_plain_dict(base, scopes):
+        if isinstance(node, ast.expr) and not _is_plain_dict(base, scopes):
             places.append(f"{rel}:{node.lineno}: `{ast.unparse(node)[:80]}`")
     return places
 

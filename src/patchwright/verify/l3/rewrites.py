@@ -70,7 +70,8 @@ def _accesses(scopes: FileScopes) -> dict[tuple[int, str, str], list[ast.expr]]:
         owner = scopes.parents.get(node)
         while owner is not None and owner not in owners:
             owner = scopes.parents.get(owner)
-        found.setdefault((owners.get(owner, 0), root.id, key), []).append(node)
+        owner_id = owners.get(owner, 0) if owner is not None else 0
+        found.setdefault((owner_id, root.id, key), []).append(node)
     for nodes in found.values():
         nodes.sort(key=lambda n: (n.lineno, n.col_offset, n.end_lineno, n.end_col_offset))
     return found

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import shutil
@@ -69,25 +70,39 @@ def worktree_session(
     wt_root = root / ".patchwright" / "wt"
     wt_root.mkdir(parents=True, exist_ok=True)
     wt_path = wt_root / spec.spec_id
-
-    if wt_path.exists():
-        _run_git(root, "worktree", "remove", "--force", str(wt_path))
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-        _run_git(root, "worktree", "prune")
-
-    proc = _run_git(root, "worktree", "add", "-B", branch, str(wt_path), base_sha)
-    if proc.returncode != 0:
-        raise GitDeliveryError(f"git worktree add failed: {proc.stderr.strip()}")
+    lock_path = wt_root / f"{spec.spec_id}.lock"
+    lock_fh = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock_fh.close()
+        raise GitDeliveryError(
+            f"Another patchwright run is already using worktree {wt_path}"
+        ) from exc
 
     try:
-        yield wt_path, base_sha, branch
-    finally:
-        if not keep_worktree:
-            rm_proc = _run_git(root, "worktree", "remove", "--force", str(wt_path))
-            if rm_proc.returncode != 0 and wt_path.exists():
+        if wt_path.exists():
+            _run_git(root, "worktree", "remove", "--force", str(wt_path))
+            if wt_path.exists():
                 shutil.rmtree(wt_path, ignore_errors=True)
             _run_git(root, "worktree", "prune")
+
+        proc = _run_git(root, "worktree", "add", "-B", branch, str(wt_path), base_sha)
+        if proc.returncode != 0:
+            raise GitDeliveryError(f"git worktree add failed: {proc.stderr.strip()}")
+
+        try:
+            yield wt_path, base_sha, branch
+        finally:
+            if not keep_worktree:
+                rm_proc = _run_git(root, "worktree", "remove", "--force", str(wt_path))
+                if rm_proc.returncode != 0 and wt_path.exists():
+                    shutil.rmtree(wt_path, ignore_errors=True)
+                _run_git(root, "worktree", "prune")
+    finally:
+        lock_path.unlink(missing_ok=True)
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
 
 
 def _validate_rel_path(worktree: Path, rel_file: str) -> Path:

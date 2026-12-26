@@ -2,7 +2,7 @@
 
 **Where:** `worktree_session()` in `src/patchwright/delivery/git_ops.py`
 
-**Status:** open. Seen on `feature/l3-hardening`, not fixed there.
+**Status:** fixed on `feature/l3-hardening` via a non-blocking per-repo/spec worktree lock (`fcntl.flock`) in `worktree_session()` so concurrent runs fail fast with `GitDeliveryError` instead of deleting each other's worktree.
 
 ## What goes wrong
 

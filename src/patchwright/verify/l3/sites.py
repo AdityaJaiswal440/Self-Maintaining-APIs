@@ -102,7 +102,8 @@ class LineMap:
                 added = len(markers) if not changed else markers.count("+")
                 if old <= line < old + removed:
                     if not changed:
-                        return (new + line - old,) * 2
+                        pos = new + line - old
+                        return pos, pos
                     return new, new + max(added - 1, 0)
                 old, new = old + removed, new + added
             offset = new - old

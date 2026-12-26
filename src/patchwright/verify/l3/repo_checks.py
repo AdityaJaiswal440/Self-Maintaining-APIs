@@ -18,10 +18,15 @@ from patchwright.verify.l3.calls import _line_map_for, _load_source_files
 from patchwright.verify.l3.common import _CLIENT_CTORS, make_check
 from patchwright.verify.l3.global_key import (
     key_dependents,
+    lost_settings,
     removed_global_keys,
     sets_global_key,
 )
-from patchwright.verify.l3.late_clients import clients_without_the_key, newly_missing_clients
+from patchwright.verify.l3.late_clients import (
+    added_client_sdks,
+    clients_without_the_key,
+    newly_missing_clients,
+)
 from patchwright.verify.l3.leftovers import Leftover, find_leftovers
 from patchwright.verify.l3.response import ResponseTracker
 from patchwright.verify.l3.rewrites import unproven_rewrites
@@ -95,20 +100,29 @@ def _keyless_client_checks(
 
 
 def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
-    """Failed checks for functions that depend on a client the patch only creates later."""
+    """Failed checks for functions missing a late client or module settings ignored by a new client."""
     checks: list[ContractCheck] = []
     for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
         versions = _before_and_after(plan, repo, rel)
         if isinstance(versions, str):
             continue  # every planned call in this file is reported as not located
+        original, patched = versions
         checks += [
             make_check(
                 f"client:{rel}:{line}",
                 f"`{name}` may not exist yet when this function runs: the patch creates it, "
                 "or first uses it, somewhere that does not always run before",
             )
-            for line, name in newly_missing_clients(*versions)
+            for line, name in newly_missing_clients(original, patched)
         ]
+        for sdk in sorted(added_client_sdks(original, patched)):
+            for target in lost_settings(patched, sdk):
+                checks.append(
+                    make_check(
+                        f"client:{rel}:{target.lineno}",
+                        f"`{ast.unparse(target)} = ...` stays on the module and is ignored by the new client",
+                    )
+                )
     return checks
 
 

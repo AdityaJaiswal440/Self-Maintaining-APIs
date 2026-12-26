@@ -10,6 +10,17 @@ from libcst.codemod.visitors import AddImportsVisitor, RemoveImportsVisitor
 
 from patchwright.schemas import CodemodRule
 
+_REQUEST_OPTIONS = frozenset({
+    "api_key",
+    "content_type",
+    "headers",
+    "idempotency_key",
+    "max_network_retries",
+    "stripe_account",
+    "stripe_context",
+    "stripe_version",
+})
+
 
 def _dotted(expr: cst.BaseExpression) -> str | None:
     if isinstance(expr, cst.Name):
@@ -247,23 +258,23 @@ class _ClientAttrRewriter(cst.CSTTransformer):
                         new_args.append(arg)
 
                 if wrap_params:
-                    elements = [
-                        cst.DictElement(
-                            key=cst.SimpleString(f'"{a.keyword.value}"'),
-                            value=a.value,
-                        )
-                        for a in new_args
-                        if a.keyword is not None
-                    ]
-                    final_args = (
+                    groups: dict[str, list[cst.DictElement]] = {"params": [], "options": []}
+                    for a in new_args:
+                        if a.keyword is not None:
+                            group = "options" if a.keyword.value in _REQUEST_OPTIONS else "params"
+                            key = cst.SimpleString(f'"{a.keyword.value}"')
+                            groups[group].append(cst.DictElement(key=key, value=a.value))
+                    final_args = tuple(
                         cst.Arg(
-                            keyword=cst.Name("params"),
+                            keyword=cst.Name(group),
                             value=cst.Dict(elements=elements),
                             equal=cst.AssignEqual(
                                 whitespace_before=cst.SimpleWhitespace(""),
                                 whitespace_after=cst.SimpleWhitespace(""),
                             ),
-                        ),
+                        )
+                        for group, elements in groups.items()
+                        if elements or group == "params"
                     )
                 else:
                     final_args = tuple(new_args)
@@ -374,6 +385,8 @@ def apply_client_and_attr_rules(
     """Apply RENAME_ATTR_PATH and GLOBAL_TO_CLIENT transforms losslessly."""
     aliases, client_ctors = _extract_module_aliases(module)
     existing_client = _find_existing_module_client(module, aliases)
+    if existing_client and global_rules:
+        return module, False
     client_name = existing_client or "client"
 
     rewriter = _ClientAttrRewriter(

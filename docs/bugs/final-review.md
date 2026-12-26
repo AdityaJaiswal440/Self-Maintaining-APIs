@@ -1,9 +1,9 @@
-# Final review of `feature/l3-hardening`: eight open problems
+# Final review of `feature/l3-hardening`: resolution status
 
 20 small apps and 58 repos with code that is easy to migrate wrongly were run through
-`patchwright run --dry-run --full-verify` with Docker. These eight problems are in the patch engine,
-the discovery, the rules and the PR text. They are still open on this branch. Start with 1, 2 and 3.
-The numbers come from the full review; the missing ones are already fixed here.
+`patchwright run --dry-run --full-verify` with Docker. Problems 1, 2, 3, 5, 7, 9, and 10 (plus
+the worktree lock and L3 type-check cleanup) have now been resolved on `feature/l3-hardening`,
+while problem 8 stays deferred as decided below.
 
 | Nr. | Problem | Today | With the tested fix |
 |---|---|---|---|

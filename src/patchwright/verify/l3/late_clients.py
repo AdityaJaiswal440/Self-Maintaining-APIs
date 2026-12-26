@@ -46,6 +46,19 @@ def newly_missing_clients(original: FileScopes, patched: FileScopes) -> Iterator
         yield from sorted({(use.lineno, name) for use in bad})
 
 
+def added_client_sdks(original: FileScopes, patched: FileScopes) -> set[str]:
+    """SDKs for which the patch added at least one new client constructor call."""
+    known = Counter(_client_and_key(call, cls) for call, cls in _created_clients(original))
+    added: set[str] = set()
+    for call, cls in _created_clients(patched):
+        key = _client_and_key(call, cls)
+        if known[key] > 0:
+            known[key] -= 1
+        else:
+            added.add(cls.split(".")[0])
+    return added
+
+
 def clients_without_the_key(
     original: FileScopes, patched: FileScopes
 ) -> list[tuple[ast.Call, str]]:

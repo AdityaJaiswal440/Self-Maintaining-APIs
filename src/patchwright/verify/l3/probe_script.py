@@ -21,7 +21,7 @@ def _resolve_target(symbol: str) -> tuple[Any, bool]:
         mod = importlib.import_module("openai.resources.chat.completions")
         return mod.AsyncCompletions.create, True
     if symbol.startswith("stripe.StripeClient."):
-        import stripe
+        import stripe  # type: ignore[import-not-found]
         rest = symbol[len("stripe.StripeClient."):]
         if rest == "__init__":
             return stripe.StripeClient, False

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TypeGuard
 
 from patchwright.discovery.python_adapter import _pin_value_is_affected
 from patchwright.schemas import ChangeSpec, CodemodRule, RuleKind
@@ -95,7 +96,11 @@ class _Scan:
             base = self._symbol(scopes, node.value)
             if base:
                 return f"{base}.{node.attr}"
-        elif _is_getattr(node):
+        elif (
+            _is_getattr(node)
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
             base = self._symbol(scopes, node.args[0])
             return f"{base}.{node.args[1].value}" if base else None
         resolved = scopes.resolve(node)
@@ -192,8 +197,11 @@ class _Scan:
                     pins.append((node, node.value))
         elif isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
-                name = key.value if isinstance(key, ast.Constant) else None
-                if isinstance(name, str) and name.lower() == rule.match_symbol.lower():
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and key.value.lower() == rule.match_symbol.lower()
+                ):
                     pins.append((key, value))
         elif isinstance(node, ast.Call):
             symbol = self._symbol(scopes, node.func) or ""
@@ -210,7 +218,7 @@ class _Scan:
                 yield "cannot tell which API version is pinned"
 
 
-def _is_getattr(node: ast.AST) -> bool:
+def _is_getattr(node: ast.AST) -> TypeGuard[ast.Call]:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)

@@ -113,7 +113,7 @@ These layouts were checked with L3 alone:
 If L1 fails, the client is still listed in the Guided Issue. If L2 fails, the run stops without a
 Guided Issue, as it does for every L2 failure.
 
-See `clients_without_the_key()` in `src/patchwright/verify/l3_late_clients.py` and
+See `clients_without_the_key()` in `src/patchwright/verify/l3/late_clients.py` and
 `tests/test_l3_client_key.py`.
 
 ## Possible fix

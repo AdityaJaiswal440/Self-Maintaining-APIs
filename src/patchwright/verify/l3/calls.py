@@ -226,12 +226,11 @@ def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> li
                     add(node, "pin_assign", ref.dotted, pin)
         elif isinstance(node, ast.Dict):
             for key, value_node in zip(node.keys, node.values, strict=False):
-                is_pin_key = (
+                if (
                     isinstance(key, ast.Constant)
                     and isinstance(key.value, str)
                     and key.value.lower() in pin_symbols
-                )
-                if is_pin_key:
+                ):
                     value, is_lit = _literal_or_placeholder(value_node)
                     pin = {"value": value if is_lit else "", "is_lit": is_lit, "source": key.value}
                     add(key, "pin_dict", key.value, pin)

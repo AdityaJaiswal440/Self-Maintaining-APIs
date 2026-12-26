@@ -190,8 +190,12 @@ def _change(
             )
             return None if is_changed else nothing
         key = parent.slice
-        is_plain = isinstance(outer, ast.Assign) and len(outer.targets) == 1
-        if is_plain and isinstance(key, ast.Constant) and isinstance(key.value, str):
+        if (
+            isinstance(outer, ast.Assign)
+            and len(outer.targets) == 1
+            and isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+        ):
             return outer, DictContents(items={key.value: outer.value})
         return None
     if isinstance(parent, ast.Attribute):

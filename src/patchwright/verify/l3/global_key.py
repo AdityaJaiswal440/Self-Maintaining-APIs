@@ -65,6 +65,15 @@ def global_key_values(scopes: FileScopes, sdk: str) -> list[ast.expr]:
     ]
 
 
+def lost_settings(scopes: FileScopes, sdk: str) -> list[ast.Attribute]:
+    """`openai.organization = ...` or `stripe.api_version = ...`: a new client ignores them."""
+    return [
+        target
+        for target, _ in scopes.attribute_stores
+        if target.attr not in {*_KEY_SETTINGS, "log"} and _is_sdk_module(scopes, target.value, sdk)
+    ]
+
+
 def _is_sdk_module(scopes: FileScopes, node: ast.expr, sdk: str) -> bool:
     if _symbol(scopes, node, sdk) == sdk:
         return True
