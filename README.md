@@ -6,7 +6,7 @@
 > Built in response to Y Combinator's Fall 2026 Request for Startups (#13): [**"Self-Maintaining APIs"**](https://www.ycombinator.com/rfs#self-maintaining-apis) by Harsha Gaddipati.
 > Full technical specification: [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md)
 
-![status](https://img.shields.io/badge/status-v0.1.0--alpha%20(spec%20%2B%20scaffold)-amber)
+![status](https://img.shields.io/badge/status-v0.1.0--alpha%20(CLI%20%2B%20L1%2FL2%2FL3)-amber)
 ![python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![stack](https://img.shields.io/badge/engine-libcst%20%2B%20tree--sitter%20%2B%20Pydantic%20v2-009688)
 
@@ -82,7 +82,7 @@ See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, i
 
 ## Benchmark & Evaluation Design (Target Proof Bar)
 
-Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
+Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`; `O08–O10` are not written yet)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
 | Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
 |---|---|---|---|
@@ -99,10 +99,34 @@ Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01�
 ## Honest Scope & Current Repository Status
 
 ### Current Status (`v0.1.0-alpha.1`)
-This repository currently contains:
-- The complete [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) system specification (post-audit remediation of P0/P1 findings).
-- An initial Python FastAPI/Pydantic project scaffold (`backend/`, `frontend/`, `tests/`) with passing smoke tests (`pytest`).
-- **Not yet implemented:** the `src/patchwright/` CLI package, `pyproject.toml`/`uv.lock`, `libcst` codemods, dual-venv L1/L2/L3 verification runners, `Dockerfile` / `docker/sandbox.Dockerfile`, and container packages (`ghcr.io`). Migration from the initial `backend/` scaffold to `src/patchwright/` starts in Week 1 of [Section 12](./ARCHITECTURE.md#section-12-4-week-solo-execution-roadmap--founder-hiring-proof-bar).
+Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
+- The `patchwright` CLI (`src/patchwright/`): `run`, `scan`, `apply` and `registry`, with signed ChangeSpec loading, version scoping, call-site discovery, the blast-radius gate, and Tier-A (`libcst`) deterministic patches. The compiled Stripe/OpenAI registry is in `registry/`.
+- **Verification, all three layers** (`patchwright run --dry-run --full-verify`):
+  - **L1** static: `ruff`, `pyright` in base and target venvs, and a legacy-symbol scan. Test files are not type-checked (L2 runs them), and type findings that only say a value may be `None` or is loosely typed are ignored. A failure is explained in `report.md` and `l1_result.json`.
+  - **L2** behavioral: pytest in a hardened `--network none` Docker sandbox (base vs patched) with `StaleMockDiagnosis`, and a repair retry for stale mocks.
+  - **L3** contract. A planned call that it cannot check fails closed to a Guided Issue. Some wrong code still gets a PR ([known gaps](./docs/bugs/final-review.md)):
+    - Every planned call is matched one to one to a patched call by its position, and checked against the SDK signature, `Unpack[TypedDict]` and the OpenAPI request schema. Positional arguments and dicts passed to the call are checked too.
+    - A name such as `client` only counts as the SDK client if it provably is one in that scope.
+    - Old usage outside the plan is reported: old response access, `AsyncOpenAI` calls, old parameters, and calls that still need a `stripe.api_key` or `openai.api_key` the patch removes.
+    - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
+    - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one never stands in for the other checks. If the recorder breaks, the run prints a warning.
+  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now, with or without `--full-verify`.
+- The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
+
+Not built yet:
+- **Live GitHub PR delivery** (Phase 5): runs only write local artifacts (`--dry-run` is required).
+- **Tier-B LLM patching** and the LLM repair loop. Only deterministic patches exist.
+- **The evals runner** (`.patchwright/evals.yaml`): the eval hook is reported as `UNVERIFIED` for model swaps.
+- **Live Stripe/OpenAI sandbox checks** in L3.
+- **`patchwright verify --run <id>`**: a run folder does not yet save enough to re-run verification, so this command is a stub.
+- **`patchwright bench`** (`run` and `select-local`): both commands only print that they are not implemented.
+- Container packaging (`ghcr.io`) and the composite GitHub Action.
+
+### Known Problems
+- **One run at a time per repo.** Two runs on the same repo and spec share a worktree folder and break each other ([details](./docs/bugs/worktree-collision.md)).
+- **Not all HTTP is recorded.** The recorder sees `requests` and sync `httpx` only. It misses async calls and the current OpenAI SDK, which uses `httpx2`, and prints no warning for them. These calls still get the other L3 checks.
+- **The patch engine rewrites `r["x"]` by variable name for a whole file** ([details](./docs/bugs/response-access-rewrite.md)). L3 blocks the wrong ones.
+- **Some correct code is blocked** because L3 cannot prove it, for example a client returned by a factory function (`client = make_client()`).
 
 ### Explicit v1 Limitations
 - **Python only** in v1 (TypeScript/Node via `tree-sitter` is reserved for v2 behind `LanguageAdapter`).
@@ -111,17 +135,27 @@ This repository currently contains:
 
 ---
 
-## Current Quickstart (v0.1.0-alpha.1 Scaffold)
+## Quickstart
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
+uv sync
+uv run pytest -q                       # Docker tests are skipped if Docker is not running
 
-pytest
-uvicorn backend.app:app --reload
+# Build the L2/L3 sandbox image once (needs Docker):
+docker build -t patchwright-sandbox:1 \
+  -f src/patchwright/verify/sandbox.Dockerfile src/patchwright/verify
+
+# Try it on a fixture repo (it must be a git repo with a clean tree):
+uv run patchwright scan --repo path/to/repo
+uv run patchwright run --repo path/to/repo --specs stripe-invoice-billing-rename \
+  --dry-run --full-verify
 ```
+
+The run folder (`runs/<run-id>/`) always gets `report.md`. It also gets `pr_body.md` when
+verification passes, or `issue_body.md` (a Guided Issue) when the blast-radius gate or L3 stops the
+change. If the engine makes no patch, or the setup, L1 or L2 fails, the command exits with 1. It then
+writes a Guided Issue only if L1 failed and old usage is left outside the plan. L3 adds
+`verification_report.json`.
 
 ---
 

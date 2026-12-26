@@ -56,6 +56,36 @@ components:
           type: boolean
         metadata:
           $ref: "#/components/schemas/PaymentIntentMetadata"
+        allowed_payment_method_types: {}
+        amount_details: {}
+        application_fee_amount: {}
+        automatic_payment_methods: {}
+        capture_method: {}
+        confirmation_method: {}
+        confirmation_token: {}
+        customer_account: {}
+        error_on_requires_action: {}
+        excluded_payment_method_types: {}
+        expand: {}
+        hooks: {}
+        mandate: {}
+        mandate_data: {}
+        off_session: {}
+        on_behalf_of: {}
+        payment_details: {}
+        payment_method_configuration: {}
+        payment_method_data: {}
+        payment_method_options: {}
+        radar_options: {}
+        receipt_email: {}
+        return_url: {}
+        setup_future_usage: {}
+        shipping: {}
+        statement_descriptor: {}
+        statement_descriptor_suffix: {}
+        transfer_data: {}
+        transfer_group: {}
+        use_stripe_sdk: {}
     InvoiceCreateRequest:
       type: object
       required: [customer]
@@ -78,6 +108,31 @@ components:
           type: string
         metadata:
           $ref: "#/components/schemas/PaymentIntentMetadata"
+        account_tax_ids: {}
+        application_fee_amount: {}
+        auto_advance: {}
+        automatic_tax: {}
+        automatically_finalizes_at: {}
+        custom_fields: {}
+        customer_account: {}
+        default_tax_rates: {}
+        discounts: {}
+        due_date: {}
+        effective_at: {}
+        expand: {}
+        footer: {}
+        from_invoice: {}
+        issuer: {}
+        number: {}
+        on_behalf_of: {}
+        payment_settings: {}
+        pending_invoice_items_behavior: {}
+        rendering: {}
+        shipping_cost: {}
+        shipping_details: {}
+        statement_descriptor: {}
+        subscription: {}
+        transfer_data: {}
     CustomerCreateRequest:
       type: object
       required: []
@@ -91,3 +146,22 @@ components:
           type: string
         metadata:
           $ref: "#/components/schemas/PaymentIntentMetadata"
+        address: {}
+        balance: {}
+        business_name: {}
+        cash_balance: {}
+        expand: {}
+        individual_name: {}
+        invoice_prefix: {}
+        invoice_settings: {}
+        next_invoice_sequence: {}
+        payment_method: {}
+        phone: {}
+        preferred_locales: {}
+        shipping: {}
+        source: {}
+        tax: {}
+        tax_exempt: {}
+        tax_id_data: {}
+        test_clock: {}
+        validate: {}

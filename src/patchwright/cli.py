@@ -22,7 +22,14 @@ from patchwright.orchestrator import PatchwrightError, RunOrchestrator, ensure_c
 from patchwright.patch import apply_proactive_test_sync, build_tier_a_patch_plan
 from patchwright.registry.compiler import build_registry, draft_rule
 from patchwright.registry.loader import load_specs_from_registry
-from patchwright.schemas import BlastClass, MigrationResult, PipelineState, Severity
+from patchwright.schemas import (
+    BlastClass,
+    ChangeSpec,
+    EvalHookResult,
+    MigrationResult,
+    PipelineState,
+    Severity,
+)
 from patchwright.scoping.evaluator import (
     ApplicabilityStatus,
     build_repo_snapshot,
@@ -31,7 +38,13 @@ from patchwright.scoping.evaluator import (
 from patchwright.verify.env_prep import EnvPrepError, prepare_environments
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
 from patchwright.verify.l2 import run_l2
-from patchwright.verify.l3_contract import build_verification_report, run_l3
+from patchwright.verify.l3 import (
+    RecorderError,
+    build_verification_report,
+    leftover_checks,
+    run_l3,
+    run_recorded_http_in_sandbox,
+)
 
 app = typer.Typer(
     name="patchwright",
@@ -274,12 +287,17 @@ def run(
                 )
                 raise typer.Exit(code=1)
 
+            eval_hook = eval_hook_for(spec)
+            is_draft = eval_hook.status == "UNVERIFIED"
+            draft_note = " Draft PR only: behaviour is unverified." if is_draft else ""
             pr_md = render_pr_body(
                 spec=spec,
                 plan=plan,
                 run_id=orch.run_id,
                 idem_key=idem,
                 detected_version=detected_ver,
+                is_draft=is_draft,
+                eval_status=eval_hook.status,
                 l1_ruff_status="✅ 0",
                 l1_types_status="⚪ skipped (pass --full-verify for dual-venv pyright + L2 + L3)",
                 l1_legacy_status="✅ 0",
@@ -288,9 +306,12 @@ def run(
             orch.write_artifact("pr_body.md", pr_md)
             orch.emit_report(
                 status="DRY_RUN_L1_VERIFIED",
-                summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files).",
+                summary=f"Branch {branch} patched & L1 checked locally ({len(plan.patches)} files)."
+                + draft_note,
             )
             typer.echo(f"Dry-run complete ({orch.run_id}): artifacts at {orch.run_dir}")
+            if draft_note:
+                typer.echo(draft_note.strip())
             return
 
         # Full L1 -> L2 -> L3 verification path
@@ -314,8 +335,24 @@ def run(
             reason="full_l1_complete",
             metadata={"ok": l1_res.ok},
         )
+        orch.write_artifact("l1_result.json", l1_res.model_dump(mode="json"))
         if not l1_res.ok:
-            orch.abort_fail_closed("L1 static check failed")
+            orch.abort_fail_closed("L1 static check failed", details=l1_res.failures())
+            # L3 never runs now, so say here where old usage outside the plan is still left.
+            if leftovers := leftover_checks(spec, wt, plan=plan):
+                orch.transition(PipelineState.GUIDED_ISSUE, reason="l1_failed_with_old_usage_left")
+                issue_md = render_guided_issue_body(
+                    spec=spec,
+                    reason="L1 static check failed and old usage is left outside the plan",
+                    decided_by="l1_static",
+                    call_sites=matched_sites,
+                    coupled_surfaces=spec.blast_radius_hints.coupled_surfaces,
+                    idem_key=idem,
+                    scaffold=build_migration_scaffold(spec),
+                    evidence_signals=[f"{c.call_id}: {c.detail}" for c in leftovers],
+                )
+                orch.write_artifact("issue_body.md", issue_md)
+                typer.echo(f"L1 failed; Guided Issue written to {orch.run_dir / 'issue_body.md'}")
             raise typer.Exit(code=1)
 
         orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")
@@ -326,12 +363,21 @@ def run(
             raise typer.Exit(code=1)
 
         orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
+        recorded, recorder_warnings = collect_recorded_requests(wt, orch.run_dir)
+        for warning in recorder_warnings:
+            typer.echo(f"WARNING: {warning}", err=True)
         l3_res = run_l3(
             spec=spec,
             plan=plan,
             patched_repo=wt,
             target_python=envs.target_python,
+            recorded_requests=recorded,
         )
+        if recorder_warnings:
+            l3_res = l3_res.model_copy(
+                update={"warnings": [*l3_res.warnings, *recorder_warnings]}
+            )
+        orch.write_artifact("l3_result.json", l3_res.model_dump(mode="json"))
         report = build_verification_report(
             base_sdk_resolved=envs.base_sdk_resolved,
             target_sdk_resolved=envs.target_sdk_resolved,
@@ -339,6 +385,7 @@ def run(
             l1_types=l1_res.types,
             l2=l2_res,
             l3=l3_res,
+            nondeterminism_eval=eval_hook_for(spec),
         )
         orch.write_artifact("verification_report.json", report.model_dump(mode="json"))
 
@@ -392,6 +439,35 @@ def run(
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
         typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
+
+
+def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
+    """Eval hook result for the final gate. The evals runner is not built, so a migration with
+    nondeterministic behaviour (a model swap) stays UNVERIFIED and can only become a draft PR."""
+    if spec.nondeterministic_behavior:
+        return EvalHookResult(
+            status="UNVERIFIED",
+            notes="Behaviour can change at runtime; no evals runner has verified it.",
+        )
+    return EvalHookResult(status="NOT_APPLICABLE")
+
+
+def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
+    """Record the HTTP the patched repo's tests send, in the L2 target sandbox venv.
+
+    Returns (requests, warnings). Any recorder failure is a warning. Requests seen before a crash
+    are still returned, because a bad one must block. A healthy run without tests or without
+    traffic is not a warning.
+    """
+    venv = run_dir / "target-sandbox-venv"
+    if not venv.is_dir():
+        return [], [f"HTTP recorder skipped: target sandbox venv not found at {venv}"]
+    try:
+        return run_recorded_http_in_sandbox(patched_repo, venv, run_dir), []
+    except RecorderError as exc:
+        return exc.requests, [f"HTTP recorder did not run properly, so it covers no call: {exc}"]
+    except Exception as exc:  # noqa: BLE001 - any recorder failure becomes a warning, never a pass
+        return [], [f"HTTP recorder failed, so no recorded-traffic evidence was used: {exc}"]
 
 
 @app.command()

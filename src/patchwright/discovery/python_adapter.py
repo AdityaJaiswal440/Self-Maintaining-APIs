@@ -348,7 +348,7 @@ def _compute_confidence(
         score -= 0.4
     if swallowed_try:
         score -= 0.05
-    if (is_dynamic_kwargs and not dynamic_trace_resolved) or ambiguous_wrapper:
+    if is_dynamic_kwargs and not dynamic_trace_resolved:
         score *= 0.5
     return round(max(0.0, min(1.0, score)), 4)
 

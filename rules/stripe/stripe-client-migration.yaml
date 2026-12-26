@@ -5,7 +5,7 @@ sdk_package: stripe
 title: Migrate single-module global stripe.api_key and Customer.create to StripeClient
 severity: mandatory_breaking
 affected_sdk_range: ">=5.0.0"
-target_sdk_range: ">=10.0.0"
+target_sdk_range: ">=12.5.0"
 pinned_api_versions: []
 deprecation_date: null
 sunset_date: null

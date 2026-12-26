@@ -352,6 +352,9 @@ class PatchPlan(Strict):
     authorized_spans: list[AuthorizedSpan] = Field(default_factory=list)
     patches: list[FilePatch] = Field(default_factory=list)
     skipped_call_ids: list[str] = Field(default_factory=list)
+    # Where each planned call site was BEFORE patching. L3 needs this to match every ID in
+    # `call_ids` to a real post-patch call; without it a planned ID cannot be verified.
+    call_site_evidence: list[CallSiteEvidence] = Field(default_factory=list)
     token_budget_in: int = Field(ge=0)
     token_budget_out: int = Field(ge=0)
 

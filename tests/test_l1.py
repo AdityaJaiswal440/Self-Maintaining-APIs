@@ -43,6 +43,19 @@ def test_ruff_reports_only_new_findings_and_never_fixes(tmp_path: Path) -> None:
     assert (patched / "a.py").read_text() == "import os\nimport sys\n"
 
 
+def test_import_order_is_not_a_finding(tmp_path: Path) -> None:
+    """The patch engine adds its import next to the old one, wherever that is."""
+    base, patched = tmp_path / "base", tmp_path / "patched"
+    for repo in (base, patched):
+        write(repo, "ruff.toml", 'lint.select = ["F", "I"]\n')
+        write(repo, "config.py", "")
+    use = "print(config, sdk)\n"
+    write(base, "a.py", f"import sdk\n\nimport config\n\n{use}")
+    write(patched, "a.py", f"import config\nfrom sdk import Client\nimport sdk\n\n{use}")
+    result = l1.check_ruff(base, patched, ["a.py"])
+    assert result.summary == "a.py:2 F401 `sdk.Client` imported but unused"
+
+
 def test_repo_modules_cannot_shadow_checkers(tmp_path: Path) -> None:
     write(tmp_path, "ruff.py", "open('executed', 'w')\n")
     write(tmp_path, "a.py", "x = 1\n")

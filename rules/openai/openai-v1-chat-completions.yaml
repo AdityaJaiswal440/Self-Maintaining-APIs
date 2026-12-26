@@ -44,6 +44,70 @@ deterministic_codemod_rule:
     drop_kwargs: []
     preconditions: []
     paired_test_rewrites: false
+  - rule_id: oa-005
+    kind: rename_import
+    match_symbol: openai.error.OpenAIError
+    new_symbol: openai.OpenAIError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-006
+    kind: rename_import
+    match_symbol: openai.error.APIError
+    new_symbol: openai.APIError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-007
+    kind: rename_import
+    match_symbol: openai.error.APIConnectionError
+    new_symbol: openai.APIConnectionError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-008
+    kind: rename_import
+    match_symbol: openai.error.AuthenticationError
+    new_symbol: openai.AuthenticationError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-009
+    kind: rename_import
+    match_symbol: openai.error.PermissionError
+    new_symbol: openai.PermissionDeniedError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-010
+    kind: rename_import
+    match_symbol: openai.error.InvalidRequestError
+    new_symbol: openai.BadRequestError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-011
+    kind: rename_import
+    match_symbol: openai.error.Timeout
+    new_symbol: openai.APITimeoutError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
+  - rule_id: oa-012
+    kind: rename_import
+    match_symbol: openai.error.ServiceUnavailableError
+    new_symbol: openai.InternalServerError
+    kwarg_map: {}
+    drop_kwargs: []
+    preconditions: []
+    paired_test_rewrites: false
   - rule_id: oa-004
     kind: response_attr_access
     match_symbol: openai.ChatCompletion.create

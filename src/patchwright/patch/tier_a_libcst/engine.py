@@ -86,6 +86,7 @@ def build_tier_a_patch_plan(
     by_file: dict[str, list[CallSiteEvidence]] = {}
     skipped_ids: list[str] = []
     handled_ids: list[str] = []
+    handled_sites: list[CallSiteEvidence] = []
 
     for site in relevant_sites:
         if (
@@ -211,6 +212,7 @@ def build_tier_a_patch_plan(
             )
         )
         handled_ids.extend(s.call_id for s in sites)
+        handled_sites.extend(sites)
         for s in sites:
             authorized_spans.append(
                 AuthorizedSpan(
@@ -233,6 +235,7 @@ def build_tier_a_patch_plan(
         authorized_spans=authorized_spans,
         patches=patches,
         skipped_call_ids=skipped_ids,
+        call_site_evidence=handled_sites,
         token_budget_in=0,
         token_budget_out=0,
     )

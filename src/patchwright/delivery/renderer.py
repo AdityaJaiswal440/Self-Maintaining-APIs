@@ -36,7 +36,13 @@ def render_pr_body(
     eval_status: str = "NOT_APPLICABLE",
     skipped_items: list[str] | None = None,
 ) -> str:
-    """Render the Section 6.7 Auto-PR / Draft PR markdown body."""
+    """Render the Section 6.7 Auto-PR / Draft PR markdown body.
+
+    A nondeterministic spec is always a draft until its evals PASSED, whatever the caller says.
+    """
+    if spec.nondeterministic_behavior and eval_status != "PASSED":
+        is_draft = True
+        eval_status = "UNVERIFIED" if eval_status == "NOT_APPLICABLE" else eval_status
     env = _jinja_env()
     tpl = env.get_template("pr_body.md.j2")
     rows: list[dict[str, Any]] = [

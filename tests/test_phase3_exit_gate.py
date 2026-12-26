@@ -23,7 +23,7 @@ from patchwright.verify import docker_sandbox
 from patchwright.verify.env_prep import Environments, create_sandbox_venv
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings
 from patchwright.verify.l2 import run_l2
-from patchwright.verify.l3_contract import run_l3
+from patchwright.verify.l3 import run_l3
 
 DEV_FIXTURES = Path("evals/fixtures/dev")
 RUNNER = CliRunner()
