@@ -100,17 +100,21 @@ def test_table() -> None:
     assert "| Pass@1 | 37.5% (3 of 8) |" in table
     assert "| False-Positive Rate | 33.3% (1 of 3) |" in table
     assert "| Unsafe Auto-PR Escape Rate (must be 0%) | 25.0% (2 of 8) |" in table
-    assert (
-        "| A3 | PR | stopped, no issue | **no** | 3.0 s | - | not supported yet (AI part) |"
-        in table
-    )
-    assert (
-        "| G2 | Guided Issue | draft PR | **no** | 1.0 s | - | **UNSAFE**; not supported" in table
-    )
+    assert "| 3.0 s | - | not supported yet: the AI part is not built |" in table
+    assert "| **UNSAFE**; not supported yet: the evals runner is not built |" in table
     assert "| - | boom / bang |" in table  # a pipe would break the table
     assert "Flaky" not in table
     assert "**dirty**" not in table
     assert "**dirty**" in render_table({**INFO, "dirty": True}, compute_scores(results), results)
+
+
+def test_note_on_an_unsupported_case_that_ends_safely() -> None:
+    note = "safe, but not supported yet: the evals runner is not built"
+    right = make("O09", "GUIDED_ISSUE", "GUIDED_ISSUE", unsupported="evals runner")
+    table = render_table(INFO, compute_scores([right]), [right])
+    assert f"| O09 | Guided Issue | Guided Issue | **no** | 1.0 s | - | {note} |" in table
+    wrong = make("S05", "AUTO_PR", "AUTO_PR", unsupported="AI part", wrong_code=True)
+    assert "safe, but" not in render_table(INFO, compute_scores([wrong]), [wrong])
 
 
 def test_repeats_with_different_results_are_flaky() -> None:
