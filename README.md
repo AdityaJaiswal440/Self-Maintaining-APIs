@@ -82,7 +82,7 @@ See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, i
 
 ## Benchmark & Evaluation Design (Target Proof Bar)
 
-Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
+Evaluation is split between a **Dev/Regression Suite (the 20 cases `S01–S10` and `O01–O10`, plus `S11`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
 | Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
 |---|---|---|---|
@@ -111,7 +111,7 @@ Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
     - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
     - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one never stands in for the other checks. If the recorder breaks, the run prints a warning.
   - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) never get more than a draft PR for now, with or without `--full-verify`. If the repo has `.patchwright/evals.yaml`, they get a Guided Issue instead, because the evals cannot be run yet.
-- **The benchmark** (`patchwright bench run --suite dev`): runs every dev case with `--full-verify` in Docker, compares the PRs with `oracle/`, and writes the scores to [`evals/results/dev.md`](./evals/results/dev.md) and `eval_ledger.sqlite`. It exits with an error if any PR is unsafe.
+- **The benchmark** (`patchwright bench run --suite dev`): runs every dev case with `--full-verify` in Docker, compares the PRs with `oracle/`, and writes the scores to [`evals/results/dev.md`](./evals/results/dev.md), `evals/results/history.jsonl` and `eval_ledger.sqlite`. SDK versions are frozen to a date; `--newest-sdks` uses the newest ones instead. It exits with an error if any PR is unsafe.
 - The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
 
 Not built yet:
