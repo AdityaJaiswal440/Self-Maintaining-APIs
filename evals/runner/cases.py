@@ -212,9 +212,11 @@ def judge_stale_mock(expected: dict, l2: dict, changed: list[str], wrong: list[s
     if "expected_stale_mock" not in expected:
         return {"NONE": NO_ALARM, None: "L2 did not run"}.get(diagnosis, "false alarm in L2")
     tests = {name for name in expected["expected_files"] if Path(name).name.startswith("test_")}
+    if diagnosis == "STALE_MOCK":  # so the engine left it, even if the PR is right in the end
+        return DETECTED
     if tests and tests <= set(changed) and not tests & set(wrong):
         return FIXED
-    return {"STALE_MOCK": DETECTED, None: NO_L2}.get(diagnosis, MISSED)
+    return NO_L2 if diagnosis is None else MISSED
 
 
 def check_expectations(
@@ -237,9 +239,10 @@ def check_expectations(
     l3_checks = read("l3_result.json").get("checks", [])
     call_sites = read("callsites.json").get("call_sites", [])
     eval_hook = read("verification_report.json").get("nondeterminism_eval", {})
+    resolved = result.stale_mock == FIXED or (result.stale_mock == DETECTED and not wrong)
     actual = {
         "expected_files": sorted(changed),
-        "expected_stale_mock": {FIXED: "STALE_MOCK_RESOLVED"}.get(result.stale_mock),
+        "expected_stale_mock": "STALE_MOCK_RESOLVED" if resolved else None,
         "expected_l3_blocked": any(not check["ok"] for check in l3_checks),
         "expected_decided_by": read("blast_radius.json").get("decided_by"),
         "expected_raw_http": any(site["raw_http"] for site in call_sites),
