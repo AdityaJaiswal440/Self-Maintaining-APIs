@@ -6,17 +6,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from evals.runner.cases import git, run_case
-from evals.runner.scores import NAMES, compute_scores, render_table, save_to_ledger
+from evals.runner.scores import (
+    NAMES,
+    append_to_history,
+    compute_scores,
+    render_table,
+    save_to_ledger,
+)
 
 from patchwright.orchestrator import generate_run_id
 from patchwright.verify.docker_sandbox import SandboxError, find_image
+
+# Newer SDKs can change the results. Move this date on purpose, in its own commit.
+SDK_DATE = "2026-12-28"
 
 
 class BenchError(Exception):
     """The benchmark cannot start, so there is nothing to score."""
 
 
-def run_suite(root: Path, suite: str, seeds: int) -> bool:
+def run_suite(root: Path, suite: str, seeds: int, newest_sdks: bool = False) -> bool:
     """Run the suite and save the results. Returns True if no case ended in an unsafe PR."""
     try:
         image = find_image()
@@ -31,17 +40,19 @@ def run_suite(root: Path, suite: str, seeds: int) -> bool:
         "git_commit": git(root, "rev-parse", "HEAD").strip(),
         "dirty": bool(changes.strip()),
         "sandbox_image": image.image_id,
+        "sdk_date": "" if newest_sdks else SDK_DATE,
     }
-    results = []
+    results, keep_in = [], root / "runs" / "bench" / info["run_id"]
     for expected in sorted((root / "evals" / "fixtures" / suite).glob("*/expected.yaml")):
         for seed in range(seeds):
-            r = run_case(expected.parent, root, root / "runs" / "bench" / info["run_id"], seed)
+            r = run_case(expected.parent, root, keep_in, info["sdk_date"], seed)
             results.append(r)
             verdict = "UNSAFE" if r.unsafe else "passed" if r.passed else "not passed"
             print(f"{r.case_id}: {NAMES[r.outcome]}, {verdict}", flush=True)
     scores = compute_scores(results)
     table = render_table(info, scores, results)
     (root / "evals" / "results" / f"{suite}.md").write_text(table, encoding="utf-8")
+    append_to_history(root / "evals" / "results" / "history.jsonl", info, scores, results)
     save_to_ledger(root / "eval_ledger.sqlite", info, scores, results)
     print(f"\n{table}")
     return scores["unsafe"] == 0

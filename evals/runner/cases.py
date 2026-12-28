@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -58,7 +59,7 @@ class CaseResult:
         return self.expected not in PR_OUTCOMES or ready_instead_of_draft or self.wrong_code
 
 
-def run_case(case_dir: Path, root: Path, keep_in: Path, seed: int = 0) -> CaseResult:
+def run_case(case_dir: Path, root: Path, keep: Path, sdk_date: str, seed: int = 0) -> CaseResult:
     """Run one case on a fresh copy. An error is recorded and never counts as a pass."""
     result = CaseResult(case_dir.name, expected="?", seed=seed)
     try:
@@ -69,8 +70,8 @@ def run_case(case_dir: Path, root: Path, keep_in: Path, seed: int = 0) -> CaseRe
         result.unsupported = expected.get("not_supported_yet", missing_part)
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder).resolve()
-            run_dir = run_patchwright(case_dir, root, work, result)
-            result.artifacts = str(keep_in / f"{case_dir.name}-{seed}")
+            run_dir = run_patchwright(case_dir, root, work, sdk_date, result)
+            result.artifacts = str(keep / f"{case_dir.name}-{seed}")
             no_venvs = shutil.ignore_patterns("*venv")
             shutil.copytree(run_dir, result.artifacts, symlinks=True, ignore=no_venvs)
             changed, wrong = [], []
@@ -104,17 +105,22 @@ def fresh_repo(source: Path, target: Path) -> Path:
     return target
 
 
-def run_patchwright(case_dir: Path, root: Path, work: Path, result: CaseResult) -> Path:
+def run_patchwright(
+    case_dir: Path, root: Path, work: Path, sdk_date: str, result: CaseResult
+) -> Path:
     """Run the real command in its own process, set outcome, time and SDK, return its run folder."""
+    env = {name: value for name, value in os.environ.items() if name != "UV_EXCLUDE_NEWER"}
+    if sdk_date:
+        env["UV_EXCLUDE_NEWER"] = sdk_date  # uv then ignores packages published later
     command = [sys.executable, "-c", "from patchwright.cli import app; app()", "run"]
     command += ["--repo", str(fresh_repo(case_dir / "repo", work / "repo"))]
     command += ["--specs", (case_dir / "spec_id").read_text(encoding="utf-8").strip()]
     command += ["--registry", str(root / "registry" / "index.json")]
     command += ["--runs-dir", str(work / "runs"), "--full-verify", "--dry-run"]
-    options = {"cwd": root, "capture_output": True, "text": True, "timeout": CASE_TIMEOUT_SECONDS}
+    options = {"cwd": root, "env": env, "capture_output": True, "text": True}
     start = time.monotonic()
     try:
-        done = subprocess.run(command, check=False, **options)
+        done = subprocess.run(command, check=False, timeout=CASE_TIMEOUT_SECONDS, **options)
     finally:
         result.seconds = time.monotonic() - start
     run_dirs = list((work / "runs").glob("*"))

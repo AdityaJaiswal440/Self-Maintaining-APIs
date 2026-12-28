@@ -611,6 +611,9 @@ def bench_run(
         str, typer.Option("--suite", help="Benchmark suite. Only dev for now.")
     ] = "dev",
     seeds: Annotated[int, typer.Option("--seeds", min=1, help="Runs per case.")] = 1,
+    newest_sdks: Annotated[
+        bool, typer.Option("--newest-sdks", help="Use the newest SDKs instead of the frozen ones.")
+    ] = False,
 ) -> None:
     """Run the benchmark cases and save the scores. Exit code 1 means an unsafe PR."""
     root = Path(__file__).resolve().parents[2]
@@ -621,7 +624,7 @@ def bench_run(
     from evals.runner.bench import BenchError, run_suite
 
     try:
-        safe = run_suite(root, suite, seeds)
+        safe = run_suite(root, suite, seeds, newest_sdks)
     except BenchError as exc:
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc

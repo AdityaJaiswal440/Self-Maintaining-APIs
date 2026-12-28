@@ -43,7 +43,7 @@ def sdks_used(results: list[CaseResult]) -> str:
 
 def save_to_ledger(path: Path, info: dict, scores: dict, results: list[CaseResult]) -> None:
     """Append one row for the run and one per case. Old rows are never changed."""
-    run = {**info, "sdk_versions": sdks_used(results), **scores}
+    run = {**info, "sdk_versions": sdks_used(results), "scores": json.dumps(scores)}
     cases = [
         {"run_id": info["run_id"], **vars(r), "passed": r.passed, "unsafe": r.unsafe}
         | {"problems": json.dumps(r.problems, ensure_ascii=False)}
@@ -56,9 +56,20 @@ def save_to_ledger(path: Path, info: dict, scores: dict, results: list[CaseResul
                 columns = ", ".join(rows[0])
                 marks = ", ".join(f":{column}" for column in rows[0])
                 db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({columns})")
+                known = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column in rows[0].keys() - known:  # a ledger from an older version
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
                 db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({marks})", rows)
     finally:
         db.close()
+
+
+def append_to_history(path: Path, info: dict, scores: dict, results: list[CaseResult]) -> None:
+    """One JSON line per run. Unlike the ledger, this file is in git."""
+    run = {**info, "sdk_versions": sdks_used(results), "scores": scores}
+    run["not_passed"] = sorted({r.case_id for r in results if not r.passed})
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(run, ensure_ascii=False) + "\n")
 
 
 def share(part: float, whole: float) -> str:
@@ -68,13 +79,15 @@ def share(part: float, whole: float) -> str:
 def render_table(info: dict, scores: dict, results: list[CaseResult]) -> str:
     dirty = ", **dirty** (uncommitted changes)" if info["dirty"] else ""
     stale_mock = share(scores["stale_mock_correct"], scores["stale_mock_cases"])
+    frozen = f"frozen, only versions up to {info['sdk_date']}" if info["sdk_date"] else ""
     lines = [
-        f"# Benchmark results: {info['suite']} suite",
+        f"# Benchmark results: {info['suite']} suite{'' if frozen else ', NEWEST SDKs'}",
         "",
         "Written by `patchwright bench run`. Do not edit by hand.",
         "",
         f"- **Date:** {info['date']}",
         f"- **Git commit:** `{info['git_commit']}`{dirty}",
+        f"- **SDKs:** {frozen or '**newest, not frozen**. Do not compare with frozen runs'}",
         f"- **SDK versions (before → after):** {sdks_used(results)}",
         f"- **Sandbox image:** `{info['sandbox_image']}`",
         "",
