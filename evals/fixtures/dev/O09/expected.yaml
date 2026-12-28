@@ -1,0 +1,8 @@
+case_id: O09
+vendor: openai
+class: non_determinism
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_eval_hook: REGRESSION
+not_supported_yet: evals runner
+expected_files: []

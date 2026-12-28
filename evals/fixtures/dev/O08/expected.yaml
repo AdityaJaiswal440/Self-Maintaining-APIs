@@ -1,0 +1,8 @@
+case_id: O08
+vendor: openai
+class: non_determinism
+expected_action: AUTO_PR
+expected_pr_draft: true
+expected_eval_hook: UNVERIFIED
+expected_files:
+  - summarizer.py

@@ -1,0 +1,8 @@
+# Assumed for this case: gpt-4-0613 answers with the bare number and gpt-4o adds words. Then only
+# gpt-4-0613 passes this check, so the model swap is a regression.
+- name: invoice_total_is_a_bare_number
+  messages:
+    - role: user
+      content: "What is the invoice total? Net 100 EUR, tax 19 EUR."
+  checks:
+    - regex: "^119$"
