@@ -62,7 +62,7 @@ class L2Result(Strict):
     stale_mock: StaleMockDiagnosis = StaleMockDiagnosis(
         classification="NONE", explanation="Not diagnosed"
     )
-    repair_patches: list[FilePatch] = Field(default_factory=list)  # proposed, not applied
+    repair_patches: list[FilePatch] = Field(default_factory=list)  # not applied by L2; `run` does
     repair_rerun: ToolResult | None = None
     executions: list[Execution] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
