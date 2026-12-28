@@ -1,14 +1,13 @@
-"""Service reusing self.client instantiated via aliased OpenAI."""
+"""Service calling ChatCompletion through an import alias."""
 
-from openai import OpenAI as OAI
+from openai import OpenAI
+
+client = OpenAI()
 
 
 class SupportBot:
-    def __init__(self) -> None:
-        self.client = OAI()
-
     def reply(self, text: str) -> object:
-        return self.client.chat.completions.create(
+        return client.chat.completions.create(
             model="gpt-4",
             messages=[{"role": "user", "content": text}],
         )
