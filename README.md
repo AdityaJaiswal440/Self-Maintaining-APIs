@@ -110,14 +110,14 @@ Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
     - Old usage outside the plan is reported: old response access, `AsyncOpenAI` calls, old parameters, and calls that still need a `stripe.api_key` or `openai.api_key` the patch removes.
     - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
     - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one never stands in for the other checks. If the recorder breaks, the run prints a warning.
-  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now, with or without `--full-verify`.
-- **The benchmark** (`patchwright bench run --suite dev`): runs every dev case with `--full-verify` in Docker, compares the PRs with `oracle/`, and writes the scores to [`evals/results/dev.md`](./evals/results/dev.md) and `eval_ledger.sqlite`. It exits with an error if any PR is unsafe. O09 is unsafe today, because the evals runner does not exist yet.
+  - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) never get more than a draft PR for now, with or without `--full-verify`. If the repo has `.patchwright/evals.yaml`, they get a Guided Issue instead, because the evals cannot be run yet.
+- **The benchmark** (`patchwright bench run --suite dev`): runs every dev case with `--full-verify` in Docker, compares the PRs with `oracle/`, and writes the scores to [`evals/results/dev.md`](./evals/results/dev.md) and `eval_ledger.sqlite`. It exits with an error if any PR is unsafe.
 - The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
 
 Not built yet:
 - **Live GitHub PR delivery** (Phase 5): runs only write local artifacts (`--dry-run` is required).
 - **Tier-B LLM patching** and the LLM repair loop. Only deterministic patches exist.
-- **The evals runner** (`.patchwright/evals.yaml`): the eval hook is reported as `UNVERIFIED` for model swaps.
+- **The evals runner** (`.patchwright/evals.yaml`): a model swap in a repo with evals ends in a Guided Issue that says they were not run. Without evals, the eval hook is `UNVERIFIED`.
 - **Live Stripe/OpenAI sandbox checks** in L3.
 - **`patchwright verify --run <id>`**: a run folder does not yet save enough to re-run verification, so this command is a stub.
 - **`patchwright bench select-local`**, the holdout suite in `bench run`, and the 6 extra stale-mock cases.

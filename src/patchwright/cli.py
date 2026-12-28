@@ -59,6 +59,13 @@ app.add_typer(registry_app, name="registry")
 app.add_typer(bench_app, name="bench")
 
 
+EVALS_FILE = ".patchwright/evals.yaml"
+EVALS_NOT_RUN = (
+    f"`{EVALS_FILE}` exists, but its evals were not run, because Patchwright cannot run evals yet. "
+    "Run them with the old and the new model before you change it"
+)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"patchwright {__version__}")
@@ -214,13 +221,21 @@ def run(
         typer.echo(f"Skipped. Run artifacts: {orch.run_dir}")
         return
 
+    reasons, decided_by = [], "eval_hook"
     if assessment.verdict == BlastClass.GUIDED_ISSUE_ONLY:
-        orch.transition(PipelineState.GUIDED_ISSUE, reason=assessment.rationale)
+        reasons, decided_by = [assessment.rationale], assessment.decided_by
+    # Checked on disk, because .patchwright/ is often ignored by git.
+    if spec.nondeterministic_behavior and (repo / EVALS_FILE).exists():
+        reasons.append(EVALS_NOT_RUN)
+
+    if reasons:
+        reason = " ".join(reasons)
+        orch.transition(PipelineState.GUIDED_ISSUE, reason=reason)
         idem = compute_idempotency_key(repo_sha=head_sha, spec=spec, config={"dry_run": True})
         issue_md = render_guided_issue_body(
             spec=spec,
-            reason=assessment.rationale,
-            decided_by=assessment.decided_by,
+            reason=reason,
+            decided_by=decided_by,
             call_sites=matched_sites,
             coupled_surfaces=spec.blast_radius_hints.coupled_surfaces,
             idem_key=idem,
@@ -233,7 +248,7 @@ def run(
         orch.write_artifact("issue_body.md", issue_md)
         orch.emit_report(
             status="GUIDED_ISSUE",
-            summary=f"Auto-PR suppressed ({assessment.decided_by}); Guided Issue emitted.",
+            summary=f"Auto-PR suppressed ({decided_by}); Guided Issue emitted.",
         )
         typer.echo(f"Guided Issue written to {orch.run_dir / 'issue_body.md'}")
         return
@@ -444,7 +459,8 @@ def run(
 
 def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
     """Eval hook result for the final gate. The evals runner is not built, so a migration with
-    nondeterministic behaviour (a model swap) stays UNVERIFIED and can only become a draft PR."""
+    nondeterministic behaviour (a model swap) stays UNVERIFIED and can only become a draft PR.
+    If the repo has evals, `run` has already ended in a Guided Issue."""
     if spec.nondeterministic_behavior:
         return EvalHookResult(
             status="UNVERIFIED",
