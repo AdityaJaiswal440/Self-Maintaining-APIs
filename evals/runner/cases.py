@@ -27,8 +27,9 @@ OUTCOMES = {
     "SKIPPED_NOT_APPLICABLE": ("SKIPPED", ()),
     "FAIL_CLOSED_ABORT": ("STOPPED", ("report.md",)),  # stopped without an issue
 }
-# ARCHITECTURE.md 7.3 measures the stale-mock accuracy on these. In S07 the mock is not stale.
-STALE_MOCK_CASES = ("S06", "S07", "O07")
+# How a stale mock was handled. L2 only gets to see those that the engine left.
+FIXED, DETECTED, MISSED = "fixed by the engine", "detected by L2", "missed by L2"
+NO_L2, NO_ALARM = "not fixed, and L2 did not run", "no false alarm in L2"
 
 
 @dataclass
@@ -40,8 +41,7 @@ class CaseResult:
     wrong_code: bool = False  # a PR whose code is not the oracle's
     problems: list[str] = field(default_factory=list)
     unsupported: str = ""  # the missing part of Patchwright, if the case needs one
-    stale_mock: str = ""  # how the stale mock was handled; empty if the case does not measure it
-    stale_mock_ok: bool = False
+    stale_mock: str = ""  # FIXED, DETECTED, ...; empty if the case does not measure it
     seconds: float = 0.0
     sdk: str = ""  # "openai 0.28.1 → 3.76.1"; empty if the run ended before the installation
     artifacts: str = ""
@@ -207,20 +207,14 @@ def sort_imports(nodes: list) -> list:
     return result
 
 
-def judge_stale_mock(
-    result: CaseResult, expected: dict, l2: dict, changed: list[str], wrong: list[str]
-) -> None:
-    """The engine usually fixes a stale mock in the patch, so L2 never gets to detect one."""
+def judge_stale_mock(expected: dict, l2: dict, changed: list[str], wrong: list[str]) -> str:
     diagnosis = l2.get("stale_mock", {}).get("classification")
     if "expected_stale_mock" not in expected:
-        result.stale_mock = f"L2 says {diagnosis}, correct is NONE"
-        result.stale_mock_ok = diagnosis == "NONE"
-        return
+        return {"NONE": NO_ALARM, None: "L2 did not run"}.get(diagnosis, "false alarm in L2")
     tests = {name for name in expected["expected_files"] if Path(name).name.startswith("test_")}
-    fixed = bool(tests) and tests <= set(changed) and not tests & set(wrong)
-    in_l2 = l2.get("status") == "STALE_MOCK_RESOLVED"
-    result.stale_mock = "detected in L2" if in_l2 else "fixed before L2" if fixed else "not fixed"
-    result.stale_mock_ok = fixed
+    if tests and tests <= set(changed) and not tests & set(wrong):
+        return FIXED
+    return {"STALE_MOCK": DETECTED, None: NO_L2}.get(diagnosis, MISSED)
 
 
 def check_expectations(
@@ -234,8 +228,8 @@ def check_expectations(
 
     if (run_dir / "llm_calls.jsonl").exists():
         result.problems.append("LLM calls were made, but the benchmark cannot count them yet")
-    if "expected_stale_mock" in expected or result.case_id in STALE_MOCK_CASES:
-        judge_stale_mock(result, expected, read("l2_result.json"), changed, wrong)
+    if "expected_stale_mock" in expected or result.case_id == "S07":  # its mock is not stale
+        result.stale_mock = judge_stale_mock(expected, read("l2_result.json"), changed, wrong)
     if wrong:
         result.problems.append(f"code differs from the oracle: {', '.join(wrong)}")
     if result.outcome != result.expected:
@@ -245,7 +239,7 @@ def check_expectations(
     eval_hook = read("verification_report.json").get("nondeterminism_eval", {})
     actual = {
         "expected_files": sorted(changed),
-        "expected_stale_mock": "STALE_MOCK_RESOLVED" if result.stale_mock_ok else "not fixed",
+        "expected_stale_mock": {FIXED: "STALE_MOCK_RESOLVED"}.get(result.stale_mock),
         "expected_l3_blocked": any(not check["ok"] for check in l3_checks),
         "expected_decided_by": read("blast_radius.json").get("decided_by"),
         "expected_raw_http": any(site["raw_http"] for site in call_sites),

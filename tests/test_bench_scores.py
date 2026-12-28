@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 from evals.runner import bench
-from evals.runner.cases import CaseResult
+from evals.runner.cases import DETECTED, FIXED, MISSED, NO_ALARM, NO_L2, CaseResult
 from evals.runner.scores import (
     append_to_history,
     compute_scores,
     render_table,
     save_to_ledger,
+    wilson,
 )
 from typer.testing import CliRunner
 
@@ -39,30 +40,51 @@ def make(case_id: str, expected: str, outcome: str, seconds: float = 1.0, **more
 
 def made_up_results() -> list[CaseResult]:
     return [
-        make("A1", "AUTO_PR", "AUTO_PR", 4.0, sdk=SDK),
+        make("A1", "AUTO_PR", "AUTO_PR", 4.0, sdk=SDK, stale_mock=FIXED),
         make("A2", "AUTO_PR", "AUTO_PR", 2.0, wrong_code=True, problems=["code differs"]),  # unsafe
-        make("A3", "AUTO_PR", "STOPPED", 3.0, unsupported="AI part"),
-        make("A4", "AUTO_PR", "CRASH", 5.0, problems=["boom | bang"]),
-        make("D1", "DRAFT_PR", "DRAFT_PR", 1.0),
-        make("G1", "GUIDED_ISSUE", "GUIDED_ISSUE", 1.0, stale_mock="fixed", stale_mock_ok=True),
+        make("A3", "AUTO_PR", "STOPPED", 3.0, unsupported="AI part", stale_mock=DETECTED),
+        make("A4", "AUTO_PR", "CRASH", 5.0, problems=["boom | bang"], stale_mock=NO_L2),
+        make("D1", "DRAFT_PR", "DRAFT_PR", 1.0, stale_mock=MISSED),
+        make("G1", "GUIDED_ISSUE", "GUIDED_ISSUE", 1.0, stale_mock=NO_ALARM),
         make("G2", "GUIDED_ISSUE", "DRAFT_PR", 1.0, unsupported="evals runner"),  # unsafe
-        make("G3", "GUIDED_ISSUE", "SKIPPED", 1.0, stale_mock="not fixed"),
+        make("G3", "GUIDED_ISSUE", "SKIPPED", 1.0),
     ]
 
 
 def test_scores() -> None:
     assert compute_scores(made_up_results()) == {
         "total": 8,
+        "repeats": 1,
         "passed": 3,  # A1, D1, G1
+        "prs_opened": 4,  # A1, A2, D1, G2
+        "prs_right": 2,  # A1, D1
+        "pr_cases": 5,
         "non_pr_cases": 3,
+        "refused": 1,  # G1; G3 was skipped, but expects an issue
         "false_positives": 1,  # G2
         "unsafe": 2,  # A2, G2
-        "stale_mock_cases": 2,
-        "stale_mock_correct": 1,
+        "mocks": 4,  # not G1, whose mock is right
+        "mocks_fixed": 1,
+        "mocks_in_l2": 2,  # A3, D1
+        "mocks_detected": 1,
         "mean_seconds": 2.25,
         "p95_seconds": 5.0,
         "cost_usd": 0.0,
     }
+
+
+@pytest.mark.parametrize(
+    ("part", "whole", "repeats", "text"),
+    [
+        (16, 20, 1, "58.4% to 91.9%"),
+        (0, 20, 1, "0.0% to 16.1%"),
+        (20, 20, 1, "83.9% to 100.0%"),
+        (48, 60, 3, "58.4% to 91.9%"),  # repeats of a case are not more cases
+        (0, 0, 1, "-"),
+    ],
+)
+def test_wilson_range(part: int, whole: int, repeats: int, text: str) -> None:
+    assert wilson(part, whole, repeats) == text
 
 
 def test_p95_is_the_19th_of_20() -> None:
@@ -104,12 +126,21 @@ def test_table() -> None:
     assert "- **Date:** 2026-01-02 03:04 UTC" in table
     assert "- **Git commit:** `abc123`\n" in table
     assert f"- **SDK versions (before → after):** {SDK}\n" in table
-    assert "| Pass@1 | 37.5% (3 of 8) |" in table
-    assert "| False-Positive Rate | 33.3% (1 of 3) |" in table
-    assert "| Unsafe Auto-PR Escape Rate (must be 0%) | 25.0% (2 of 8) |" in table
-    assert "| 3.0 s | - | not supported yet: the AI part is not built |" in table
+    assert "| Pass@1 | 37.5% (3 of 8) | 13.7% to 69.4% |" in table
+    assert "| Right PRs, out of all PRs opened | 50.0% (2 of 4) | 15.0% to 85.0% |" in table
+    assert "| Fixed, out of all cases that expect a PR | 40.0% (2 of 5) | 11.8% to 76.9% |" in table
+    assert (
+        "| Refused, out of all cases that expect no PR | 33.3% (1 of 3) | 6.1% to 79.2% |" in table
+    )
+    assert "| False-Positive Rate | 33.3% (1 of 3) | |" in table
+    assert "| Unsafe Auto-PR Escape Rate (must be 0%) | 25.0% (2 of 8) | 7.1% to 59.1% |" in table
+    assert "| Stale mocks fixed by the engine | 25.0% (1 of 4) | |" in table
+    assert "| Stale mocks detected by L2, if the engine left them | 50.0% (1 of 2) | |" in table
+    assert (
+        "| 3.0 s | - | not supported yet: the AI part is not built; stale mock: detected" in table
+    )
     assert "| **UNSAFE**; not supported yet: the evals runner is not built |" in table
-    assert "| - | boom / bang |" in table  # a pipe would break the table
+    assert "; boom / bang |" in table  # a pipe would break the table
     assert "Flaky" not in table
     assert "**dirty**" not in table
     assert "**dirty**" in render_table({**INFO, "dirty": True}, compute_scores(results), results)

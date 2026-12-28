@@ -197,20 +197,22 @@ def test_extra_fields_of_expected_yaml(
 
 
 @pytest.mark.parametrize(
-    ("test_text", "l2_status", "how", "ok"),
+    ("test_text", "diagnosis", "how", "passed"),
     [
-        ("assert method\n", "L2_PASS", "fixed before L2", True),
-        ("assert source\n", "L2_PASS", "not fixed", False),
-        ("assert source\n", "STALE_MOCK_RESOLVED", "detected in L2", False),  # not in the PR
+        ("assert method\n", "NONE", "fixed by the engine", True),
+        ("assert source\n", "STALE_MOCK", "detected by L2", False),  # but not fixed in the PR
+        ("assert source\n", "NONE", "missed by L2", False),
+        ("assert source\n", "AMBIGUOUS", "missed by L2", False),
+        ("assert source\n", None, "not fixed, and L2 did not run", False),
     ],
 )
-def test_stale_mock_counts_only_if_the_test_file_matches(
+def test_how_a_stale_mock_was_handled(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     test_text: str,
-    l2_status: str,
+    diagnosis: str | None,
     how: str,
-    ok: bool,
+    passed: bool,
 ) -> None:
     case = make_case(
         tmp_path / "S06",
@@ -219,10 +221,26 @@ def test_stale_mock_counts_only_if_the_test_file_matches(
     )
     (case / "oracle" / "test_app.py").write_text("assert method\n", encoding="utf-8")
     patch = make_patch(tmp_path, {"app.py": NEW_APP, "test_app.py": test_text})
-    l2 = {"status": l2_status, "stale_mock": {"classification": "NONE"}}
-    fake_run(monkeypatch, tmp_path, "AUTO_PR", {"diff.patch": patch, "l2_result.json": l2})
+    files = {"diff.patch": patch}
+    if diagnosis:
+        files["l2_result.json"] = {"stale_mock": {"classification": diagnosis}}
+    fake_run(monkeypatch, tmp_path, "AUTO_PR", files)
     result = run_case(case, tmp_path, tmp_path / "keep", "")
-    assert (result.stale_mock, result.stale_mock_ok, result.passed) == (how, ok, ok)
+    assert (result.stale_mock, result.passed) == (how, passed)
+
+
+@pytest.mark.parametrize(
+    ("diagnosis", "how"),
+    [("NONE", "no false alarm in L2"), ("STALE_MOCK", "false alarm in L2")],
+)
+def test_s07_has_a_right_mock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, diagnosis: str, how: str
+) -> None:
+    files = {"l2_result.json": {"stale_mock": {"classification": diagnosis}}}
+    fake_run(monkeypatch, tmp_path, "GUIDED_ISSUE", files)
+    fields = {"expected_action": "GUIDED_ISSUE", "expected_files": []}
+    result = run_case(make_case(tmp_path / "S07", None, **fields), tmp_path, tmp_path / "keep", "")
+    assert result.stale_mock == how
 
 
 @pytest.mark.parametrize("sdk_date", ["2026-12-28", ""])
