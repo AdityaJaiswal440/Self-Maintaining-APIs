@@ -82,7 +82,7 @@ See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, i
 
 ## Benchmark & Evaluation Design (Target Proof Bar)
 
-Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`; `O08–O10` are not written yet)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
+Evaluation is split between a **20-case Dev/Regression Suite (`S01–S10`, `O01–O10`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
 | Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
 |---|---|---|---|
@@ -111,6 +111,7 @@ Built and tested (`uv run pytest`, or `.venv/bin/python -m pytest`):
     - Every `r["x"]` → `r.x` rewrite must be on a proven SDK response.
     - HTTP recorded while the tests run in the sandbox is extra evidence. A bad recording blocks the PR. A good one never stands in for the other checks. If the recorder breaks, the run prints a warning.
   - The final gate gives `PASS`, `PASS_DRAFT_ONLY` or `FAIL_CLOSED`. Model swaps (`nondeterministic_behavior`) are always draft-only for now, with or without `--full-verify`.
+- **The benchmark** (`patchwright bench run --suite dev`): runs every dev case with `--full-verify` in Docker, compares the PRs with `oracle/`, and writes the scores to [`evals/results/dev.md`](./evals/results/dev.md) and `eval_ledger.sqlite`. It exits with an error if any PR is unsafe. O09 is unsafe today, because the evals runner does not exist yet.
 - The full [**`ARCHITECTURE.md` (v1.1)**](./ARCHITECTURE.md) specification.
 
 Not built yet:
@@ -119,7 +120,7 @@ Not built yet:
 - **The evals runner** (`.patchwright/evals.yaml`): the eval hook is reported as `UNVERIFIED` for model swaps.
 - **Live Stripe/OpenAI sandbox checks** in L3.
 - **`patchwright verify --run <id>`**: a run folder does not yet save enough to re-run verification, so this command is a stub.
-- **`patchwright bench`** (`run` and `select-local`): both commands only print that they are not implemented.
+- **`patchwright bench select-local`**, the holdout suite in `bench run`, and the 6 extra stale-mock cases.
 - Container packaging (`ghcr.io`) and the composite GitHub Action.
 
 ### Known Problems
