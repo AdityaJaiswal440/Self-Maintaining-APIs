@@ -1,0 +1,47 @@
+"""`patchwright bench run`: run every case of a suite, one after the other, and save the scores."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from evals.runner.cases import git, run_case
+from evals.runner.scores import NAMES, compute_scores, render_table, save_to_ledger
+
+from patchwright.orchestrator import generate_run_id
+from patchwright.verify.docker_sandbox import SandboxError, find_image
+
+
+class BenchError(Exception):
+    """The benchmark cannot start, so there is nothing to score."""
+
+
+def run_suite(root: Path, suite: str, seeds: int) -> bool:
+    """Run the suite and save the results. Returns True if no case ended in an unsafe PR."""
+    try:
+        image = find_image()
+    except (SandboxError, OSError) as exc:
+        raise BenchError(f"The benchmark needs Docker and the sandbox image. {exc}") from exc
+    # The results of the last run are not a change to the code under test.
+    changes = git(root, "status", "--porcelain", "--", ".", ":(exclude)evals/results")
+    info = {
+        "run_id": generate_run_id(),
+        "date": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        "suite": suite,
+        "git_commit": git(root, "rev-parse", "HEAD").strip(),
+        "dirty": bool(changes.strip()),
+        "sandbox_image": image.image_id,
+    }
+    results = []
+    for expected in sorted((root / "evals" / "fixtures" / suite).glob("*/expected.yaml")):
+        for seed in range(seeds):
+            r = run_case(expected.parent, root, root / "runs" / "bench" / info["run_id"], seed)
+            results.append(r)
+            verdict = "UNSAFE" if r.unsafe else "passed" if r.passed else "not passed"
+            print(f"{r.case_id}: {NAMES[r.outcome]}, {verdict}", flush=True)
+    scores = compute_scores(results)
+    table = render_table(info, scores, results)
+    (root / "evals" / "results" / f"{suite}.md").write_text(table, encoding="utf-8")
+    save_to_ledger(root / "eval_ledger.sqlite", info, scores, results)
+    print(f"\n{table}")
+    return scores["unsafe"] == 0
