@@ -961,7 +961,7 @@ Goal: a 200-file repo must cost the same tokens as a 5-file repo.
 | S09 | Stripe | `Charges → PaymentIntents`, backend-only repo | **cross-boundary (spec-level)** | Guided Issue (still) |
 | S10 | Stripe | Raw `requests.post(api.stripe.com/v1/charges)` | raw HTTP | Guided Issue |
 | O01 | OpenAI | `ChatCompletion.create` → `client.chat.completions.create` | v0→v1 | Auto-PR |
-| O02 | OpenAI | `from openai import OpenAI as OAI`, `self.client` | alias/instance | Auto-PR |
+| O02 | OpenAI | `from openai import ChatCompletion as Chat`, `Chat.create` | alias | Auto-PR |
 | O03 | OpenAI | `openai.api_key=` + `engine=` → client + `model=` | global→client | Auto-PR |
 | O04 | OpenAI | `openai.error.RateLimitError` handlers | import rename | Auto-PR |
 | O05 | OpenAI | Response access `resp["choices"][0]["message"]["content"]` → attribute access | multi-site ripple | Auto-PR |

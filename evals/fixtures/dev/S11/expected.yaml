@@ -1,0 +1,10 @@
+case_id: S11
+vendor: stripe
+class: stale_mock_only_l2_can_detect
+expected_action: AUTO_PR
+expected_pr_draft: false
+tier: B_llm
+expected_stale_mock: STALE_MOCK_RESOLVED
+expected_files:
+  - payments.py
+  - test_payments.py

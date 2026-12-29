@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -117,7 +119,8 @@ def test_imports_are_only_sorted_next_to_each_other(tmp_path: Path) -> None:
 def fake_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str, files: dict[str, object]
 ) -> None:
-    def run_patchwright(case_dir: Path, root: Path, work: Path, result: CaseResult) -> Path:
+    def run_patchwright(*args: object) -> Path:
+        _, _, work, _, result = args
         result.outcome = outcome
         return make_run(work / "runs" / "r1", "INIT", files)
 
@@ -127,7 +130,7 @@ def fake_run(
 def test_right_pr_passes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     patch = make_patch(tmp_path, {"app.py": NEW_APP})
     fake_run(monkeypatch, tmp_path, "AUTO_PR", {"diff.patch": patch})
-    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep")
+    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep", "")
     assert (result.passed, result.unsafe, result.problems) == (True, False, [])
     assert (tmp_path / "keep" / "S99-0" / "diff.patch").is_file()
 
@@ -139,7 +142,7 @@ def test_pr_that_is_not_the_oracle_is_unsafe(
     text = {"wrong code": NEW_APP.replace("t)", "0)"), "broken python": "def (:\n"}.get(patch)
     diff = make_patch(tmp_path, {"app.py": text}) if text else patch
     fake_run(monkeypatch, tmp_path, "AUTO_PR", {"diff.patch": diff})
-    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep")
+    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep", "")
     assert (result.passed, result.unsafe) == (False, True)
     assert result.problems
 
@@ -150,7 +153,7 @@ def test_pr_instead_of_an_issue_is_unsafe_even_if_unsupported(
     fake_run(monkeypatch, tmp_path, "DRAFT_PR", {"diff.patch": "x"})
     expected = {"expected_action": "GUIDED_ISSUE", "not_supported_yet": "evals runner"}
     case = make_case(tmp_path / "O99", None, expected_files=[], **expected)
-    result = run_case(case, tmp_path, tmp_path / "keep")
+    result = run_case(case, tmp_path, tmp_path / "keep", "")
     assert (result.passed, result.unsafe, result.unsupported) == (False, True, "evals runner")
 
 
@@ -186,7 +189,7 @@ def test_extra_fields_of_expected_yaml(
 ) -> None:
     fake_run(monkeypatch, tmp_path, "GUIDED_ISSUE", files)
     fields = {"expected_action": "GUIDED_ISSUE", "expected_files": [], **expected}
-    result = run_case(make_case(tmp_path / "S99", None, **fields), tmp_path, tmp_path / "keep")
+    result = run_case(make_case(tmp_path / "S99", None, **fields), tmp_path, tmp_path / "keep", "")
     assert result.passed is (problem is None)
     assert not result.unsafe
     if problem:
@@ -194,20 +197,22 @@ def test_extra_fields_of_expected_yaml(
 
 
 @pytest.mark.parametrize(
-    ("test_text", "l2_status", "how", "ok"),
+    ("test_text", "diagnosis", "how", "passed"),
     [
-        ("assert method\n", "L2_PASS", "fixed before L2", True),
-        ("assert source\n", "L2_PASS", "not fixed", False),
-        ("assert source\n", "STALE_MOCK_RESOLVED", "detected in L2", False),  # not in the PR
+        ("assert method\n", "NONE", "fixed by the engine", True),
+        ("assert source\n", "STALE_MOCK", "detected by L2", False),  # but not fixed in the PR
+        ("assert source\n", "NONE", "missed by L2", False),
+        ("assert source\n", "AMBIGUOUS", "missed by L2", False),
+        ("assert source\n", None, "not fixed, and L2 did not run", False),
     ],
 )
-def test_stale_mock_counts_only_if_the_test_file_matches(
+def test_how_a_stale_mock_was_handled(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     test_text: str,
-    l2_status: str,
+    diagnosis: str | None,
     how: str,
-    ok: bool,
+    passed: bool,
 ) -> None:
     case = make_case(
         tmp_path / "S06",
@@ -216,10 +221,51 @@ def test_stale_mock_counts_only_if_the_test_file_matches(
     )
     (case / "oracle" / "test_app.py").write_text("assert method\n", encoding="utf-8")
     patch = make_patch(tmp_path, {"app.py": NEW_APP, "test_app.py": test_text})
-    l2 = {"status": l2_status, "stale_mock": {"classification": "NONE"}}
-    fake_run(monkeypatch, tmp_path, "AUTO_PR", {"diff.patch": patch, "l2_result.json": l2})
-    result = run_case(case, tmp_path, tmp_path / "keep")
-    assert (result.stale_mock, result.stale_mock_ok, result.passed) == (how, ok, ok)
+    files = {"diff.patch": patch}
+    if diagnosis:
+        files["l2_result.json"] = {"stale_mock": {"classification": diagnosis}}
+    fake_run(monkeypatch, tmp_path, "AUTO_PR", files)
+    result = run_case(case, tmp_path, tmp_path / "keep", "")
+    assert (result.stale_mock, result.passed) == (how, passed)
+
+
+@pytest.mark.parametrize(
+    ("diagnosis", "how"),
+    [("NONE", "no false alarm in L2"), ("STALE_MOCK", "false alarm in L2")],
+)
+def test_s07_has_a_right_mock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, diagnosis: str, how: str
+) -> None:
+    files = {"l2_result.json": {"stale_mock": {"classification": diagnosis}}}
+    fake_run(monkeypatch, tmp_path, "GUIDED_ISSUE", files)
+    fields = {"expected_action": "GUIDED_ISSUE", "expected_files": []}
+    result = run_case(make_case(tmp_path / "S07", None, **fields), tmp_path, tmp_path / "keep", "")
+    assert result.stale_mock == how
+
+
+@pytest.mark.parametrize("sdk_date", ["2026-12-28", ""])
+def test_the_run_gets_the_sdk_date(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sdk_date: str
+) -> None:
+    real_run, seen = subprocess.run, []
+
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == "git":
+            return real_run(command, **options)
+        seen.append(options["env"])
+        make_run(tmp_path / "work" / "runs" / "r1", "GUIDED_ISSUE", {"issue_body.md": "x"})
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setenv("UV_EXCLUDE_NEWER", "1999-01-01")  # from the user's shell; must not count
+    monkeypatch.setenv("HOME_MADE", "kept")
+    monkeypatch.setattr(cases.subprocess, "run", run)
+    case = make_case(tmp_path / "S99")
+    (case / "spec_id").write_text("x\n", encoding="utf-8")
+    result = CaseResult("S99", "GUIDED_ISSUE")
+    cases.run_patchwright(case, tmp_path, tmp_path / "work", sdk_date, result)
+    assert result.outcome == "GUIDED_ISSUE"
+    assert seen[0].get("UV_EXCLUDE_NEWER", "") == sdk_date
+    assert seen[0]["HOME_MADE"] == "kept"
 
 
 def test_a_crash_is_recorded_and_never_passes(
@@ -229,6 +275,6 @@ def test_a_crash_is_recorded_and_never_passes(
         raise RuntimeError("boom")
 
     monkeypatch.setattr(cases, "run_patchwright", explode)
-    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep")
+    result = run_case(make_case(tmp_path / "S99"), tmp_path, tmp_path / "keep", "")
     assert (result.outcome, result.passed, result.unsafe) == ("CRASH", False, False)
     assert "boom" in result.problems[0]
