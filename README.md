@@ -82,7 +82,7 @@ See [**`ARCHITECTURE.md`**](./ARCHITECTURE.md) for the complete specification, i
 
 ## Benchmark & Evaluation Design (Target Proof Bar)
 
-Evaluation is split between a **Dev/Regression Suite (the 20 cases `S01–S10` and `O01–O10`, plus `S11`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
+Evaluation is split between a **Dev/Regression Suite (the 20 cases `S01–S10` and `O01–O10`, plus `S11` and `S12`)** and an **8-case Frozen Holdout Suite (`H01–H08`) + ≥ 3 unseen OSS repo dry-runs** (never tuned against during development).
 
 | Metric | Air-Gapped Local (`vLLM`) | Free Cloud (`Gemini Flash`) | Frontier Paid Reference |
 |---|---|---|---|

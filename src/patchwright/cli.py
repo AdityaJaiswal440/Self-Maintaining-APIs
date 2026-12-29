@@ -9,6 +9,7 @@ import typer
 from patchwright import __version__
 from patchwright.blast import build_migration_scaffold, classify_blast_radius
 from patchwright.delivery import (
+    GitDeliveryError,
     apply_patch_plan,
     commit_patch_plan,
     compute_idempotency_key,
@@ -27,7 +28,10 @@ from patchwright.schemas import (
     BlastClass,
     ChangeSpec,
     EvalHookResult,
+    FilePatch,
     MigrationResult,
+    PatchPlan,
+    PatchRole,
     PipelineState,
     Severity,
 )
@@ -46,6 +50,7 @@ from patchwright.verify.l3 import (
     run_l3,
     run_recorded_http_in_sandbox,
 )
+from patchwright.verify.stale_mock import make_test_patch
 
 app = typer.Typer(
     name="patchwright",
@@ -225,7 +230,7 @@ def run(
     if assessment.verdict == BlastClass.GUIDED_ISSUE_ONLY:
         reasons, decided_by = [assessment.rationale], assessment.decided_by
     # Checked on disk, because .patchwright/ is often ignored by git.
-    if spec.nondeterministic_behavior and (repo / EVALS_FILE).exists():
+    if spec.nondeterministic_behavior and (repo / EVALS_FILE).is_file():
         reasons.append(EVALS_NOT_RUN)
 
     if reasons:
@@ -377,6 +382,25 @@ def run(
         if l2_res.status not in ("L2_PASS", "STALE_MOCK_RESOLVED", "BASE_BROKEN"):
             orch.abort_fail_closed(f"L2 verification failed ({l2_res.status})")
             raise typer.Exit(code=1)
+        if l2_res.status == "STALE_MOCK_RESOLVED":
+            try:
+                plan = apply_test_repair(repo, wt, plan, l2_res.repair_patches)
+            except GitDeliveryError as exc:
+                orch.abort_fail_closed("L2 test repair could not be applied", details=str(exc))
+                raise typer.Exit(code=1) from exc
+            repaired_files = sorted({r.file for r in l2_res.repair_patches})
+            repair_ruff = check_ruff(_mig.base_repo, wt, repaired_files)
+            repair_legacy = make_result(
+                "legacy_symbols",
+                legacy_symbol_findings(wt, spec.deterministic_codemod_rule, repaired_files),
+            )
+            if not (repair_ruff.ok and repair_legacy.ok):
+                orch.abort_fail_closed(
+                    "L1 static check failed after L2 test repair",
+                    details=f"ruff: {repair_ruff.summary}\nlegacy: {repair_legacy.summary}",
+                )
+                raise typer.Exit(code=1)
+            diff_text = worktree_diff(wt, base_sha)
 
         orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
         recorded, recorder_warnings = collect_recorded_requests(wt, orch.run_dir)
@@ -455,6 +479,31 @@ def run(
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
         typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
+
+
+def apply_test_repair(
+    repo: Path, worktree: Path, plan: PatchPlan, repairs: list[FilePatch]
+) -> PatchPlan:
+    """Apply and commit the test repair that made L2 green. Returns the plan with the repair.
+
+    The engine's own patch of a repaired file gets a new diff, because L3 finds calls with it.
+    """
+    repair = plan.model_copy(update={"patches": repairs})
+    if not apply_patch_plan(worktree, repair):
+        raise GitDeliveryError("L2 reported a repair, but gave no patch for it")
+    commit_patch_plan(worktree, repair)
+    repaired_files = {r.file for r in repairs}
+    patches = list(plan.patches)
+    replaced_test_mock_files: set[str] = set()
+    for i, patch in enumerate(patches):
+        if patch.file in repaired_files:
+            text = (worktree / patch.file).read_bytes().decode("utf-8")
+            new_diff = make_test_patch(repo, patch.file, text).hunks
+            patches[i] = patch.model_copy(update={"hunks": new_diff})
+            if patch.role == PatchRole.TEST_MOCK:
+                replaced_test_mock_files.add(patch.file)
+    extra_repairs = [r for r in repairs if r.file not in replaced_test_mock_files]
+    return plan.model_copy(update={"patches": [*patches, *extra_repairs]})
 
 
 def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:

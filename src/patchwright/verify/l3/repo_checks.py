@@ -129,7 +129,7 @@ def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
 def _before_and_after(plan: PatchPlan, repo: Path, rel: str) -> tuple[FileScopes, FileScopes] | str:
     """A patched file as it was before and as it is now, or why that cannot be told."""
     try:
-        text = (repo / rel).read_text(encoding="utf-8")
+        text = (repo / rel).read_bytes().decode("utf-8")
         patched = FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
         line_map = _line_map_for(plan, rel, text)
         if line_map is None:

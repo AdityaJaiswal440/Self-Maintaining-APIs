@@ -204,3 +204,64 @@ def test_max_tokens_and_model_retire_and_proactive_test_sync(tmp_path: Path) -> 
     patched_test = _apply_hunk_preview(test_src, test_patches[0].hunks[0])
     assert '@patch("openai.resources.chat.completions.Completions.create")' in patched_test
     assert "mock_create.assert_called_with(model='gpt-4', messages=[])" in patched_test
+
+
+def test_proactive_sync_handles_already_patched_test_file_and_dot_parent(tmp_path: Path) -> None:
+    from patchwright.delivery import apply_patch_plan
+    from patchwright.verify.l3.sites import build_line_map
+
+    spec = _load_spec("stripe-paymentintent-source-rename")
+    repo = tmp_path / ".hidden_parent" / "repo"
+    repo.mkdir(parents=True)
+    src = (
+        "from unittest.mock import patch\n\n"
+        "import stripe\n\n\n"
+        "def test_both():\n"
+        '    with patch("stripe.PaymentIntent.create") as mock_pi:\n'
+        '        stripe.PaymentIntent.create(amount=1, currency="usd", source="tok")\n'
+        '        mock_pi.assert_called_with(amount=1, currency="usd", source="tok")\n'
+    )
+    (repo / "test_pay.py").write_text(src, encoding="utf-8")
+
+    disc = PythonAdapter().discover(repo, [spec])
+    plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=disc)
+    synced = apply_proactive_test_sync(repo_root=repo, spec=spec, plan=plan)
+
+    assert len(synced.patches) == 1
+    assert synced.patches[0].role == PatchRole.CALL_SITE
+    modified = apply_patch_plan(repo, synced)
+    assert modified == ["test_pay.py"]
+    patched = (repo / "test_pay.py").read_text(encoding="utf-8")
+    assert patched == src.replace('source="tok"', 'payment_method="tok"')
+    assert build_line_map(synced.patches[0].hunks, patched) is not None
+
+
+def test_engine_and_sync_preserve_crlf_and_missing_eof_newline(tmp_path: Path) -> None:
+    from patchwright.delivery import apply_patch_plan
+    from patchwright.verify.l3.sites import build_line_map
+
+    spec = _load_spec("stripe-paymentintent-source-rename")
+    base = (
+        "from unittest.mock import patch\n\n"
+        "import stripe\n\n\n"
+        "def test_both():\n"
+        '    with patch("stripe.PaymentIntent.create") as mock_pi:\n'
+        '        stripe.PaymentIntent.create(amount=1, currency="usd", source="tok")\n'
+        '        mock_pi.assert_called_with(amount=1, currency="usd", source="tok")\n'
+    )
+    for label, content in [
+        ("crlf", base.replace("\n", "\r\n")),
+        ("no_nl", base.rstrip("\n")),
+        ("crlf_no_nl", base.rstrip("\n").replace("\n", "\r\n")),
+    ]:
+        repo = tmp_path / label
+        repo.mkdir()
+        (repo / "test_pay.py").write_bytes(content.encode("utf-8"))
+        disc = PythonAdapter().discover(repo, [spec])
+        plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=disc)
+        synced = apply_proactive_test_sync(repo_root=repo, spec=spec, plan=plan)
+        apply_patch_plan(repo, synced)
+        patched_bytes = (repo / "test_pay.py").read_bytes()
+        expected = content.replace('source="tok"', 'payment_method="tok"').encode("utf-8")
+        assert patched_bytes == expected, label
+        assert build_line_map(synced.patches[0].hunks, patched_bytes.decode("utf-8")) is not None

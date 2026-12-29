@@ -143,3 +143,20 @@ def test_raw_http_and_untraceable_model_route_to_guided_issue(tmp_path: Path) ->
     oa_disc = PythonAdapter().discover(oa_dir, [oa_spec])
     oa_assess = classify_blast_radius(repo_root=oa_dir, spec=oa_spec, discovery=oa_disc)
     assert oa_assess.verdict == BlastClass.GUIDED_ISSUE_ONLY
+
+
+def test_build_migration_scaffold_model_swap_and_api_version_pin() -> None:
+    model_spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["openai-model-retire-gpt-4-0613"]
+    )[0]
+    model_scaffold = build_migration_scaffold(model_spec)
+    assert 'model="gpt-4-0613"' in model_scaffold
+    assert 'model="gpt-4o"' in model_scaffold
+    assert "gpt-4o(gpt-4o=" not in model_scaffold
+
+    pin_spec = load_specs_from_registry(
+        Path("registry/index.json"), spec_ids=["stripe-api-version-pin"]
+    )[0]
+    pin_scaffold = build_migration_scaffold(pin_spec)
+    assert 'stripe.api_version = "2024-06-20"' in pin_scaffold
+    assert 'Stripe-Version: "2024-06-20"' in pin_scaffold

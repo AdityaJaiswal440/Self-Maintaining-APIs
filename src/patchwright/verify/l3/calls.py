@@ -295,7 +295,7 @@ def _collect_patched_probes(
     line_maps: dict[str, LineMap | None] = {}
     for rel_file in sorted({s.file for s in sites}):
         try:
-            text = (patched_repo / rel_file).read_text(encoding="utf-8")
+            text = (patched_repo / rel_file).read_bytes().decode("utf-8")
             scopes = files.get(rel_file) or FileScopes(ast.parse(text), frozenset(_CLIENT_CTORS))
             line_map = _line_map_for(plan, rel_file, text)
             if line_map is None:

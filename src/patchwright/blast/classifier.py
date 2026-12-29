@@ -387,14 +387,29 @@ def build_migration_scaffold(spec: ChangeSpec) -> str:
     lines: list[str] = []
     for rule in spec.deterministic_codemod_rule:
         new_sym = rule.new_symbol or rule.match_symbol
-        if rule.kwarg_map:
+        lines.append(f"# {rule.rule_id} ({rule.kind.value})")
+        if rule.kind == RuleKind.REPLACE_LITERAL:
+            pairs = list(rule.kwarg_map.items())
+            if pairs:
+                for old_val, new_val in pairs:
+                    lines.append(f'- {rule.match_symbol}(model="{old_val}", ...)')
+                    lines.append(f'+ {rule.match_symbol}(model="{new_val}", ...)')
+            else:
+                lines.append(f'- {rule.match_symbol}(model="<old>", ...)')
+                lines.append(f'+ {rule.match_symbol}(model="{new_sym}", ...)')
+        elif rule.kind == RuleKind.REPLACE_API_VERSION_PIN:
+            if "." in rule.match_symbol:
+                lines.append(f'- {rule.match_symbol} = "<pinned>"')
+                lines.append(f'+ {rule.match_symbol} = "{new_sym}"')
+            else:
+                lines.append(f'- {rule.match_symbol}: "<pinned>"')
+                lines.append(f'+ {rule.match_symbol}: "{new_sym}"')
+        elif rule.kwarg_map:
             old_args = ", ".join(f"{k}=..." for k in rule.kwarg_map)
             new_args = ", ".join(f"{v}=..." for v in rule.kwarg_map.values())
-            lines.append(f"# {rule.rule_id} ({rule.kind.value})")
             lines.append(f"- {rule.match_symbol}({old_args})")
             lines.append(f"+ {new_sym}({new_args})")
         else:
-            lines.append(f"# {rule.rule_id} ({rule.kind.value})")
             lines.append(f"- {rule.match_symbol}")
             lines.append(f"+ {new_sym}")
     if spec.contract_schema_delta and spec.contract_schema_delta.added_required_request_params:

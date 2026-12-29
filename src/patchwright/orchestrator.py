@@ -214,7 +214,7 @@ class RunOrchestrator:
         target = self.run_dir / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(content, str):
-            target.write_text(content, encoding="utf-8")
+            target.write_bytes(content.encode("utf-8"))
         else:
             target.write_text(
                 json.dumps(content, indent=2, sort_keys=True, default=str) + "\n",

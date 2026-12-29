@@ -49,10 +49,14 @@ def run_suite(root: Path, suite: str, seeds: int, newest_sdks: bool = False) -> 
             results.append(r)
             verdict = "UNSAFE" if r.unsafe else "passed" if r.passed else "not passed"
             print(f"{r.case_id}: {NAMES[r.outcome]}, {verdict}", flush=True)
+    if not results:
+        raise BenchError(f"No benchmark cases found for suite {suite!r}")
     scores = compute_scores(results)
     table = render_table(info, scores, results)
-    (root / "evals" / "results" / f"{suite}.md").write_text(table, encoding="utf-8")
-    append_to_history(root / "evals" / "results" / "history.jsonl", info, scores, results)
+    results_dir = root / "evals" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    (results_dir / f"{suite}.md").write_text(table, encoding="utf-8")
+    append_to_history(results_dir / "history.jsonl", info, scores, results)
     save_to_ledger(root / "eval_ledger.sqlite", info, scores, results)
     print(f"\n{table}")
     return scores["unsafe"] == 0

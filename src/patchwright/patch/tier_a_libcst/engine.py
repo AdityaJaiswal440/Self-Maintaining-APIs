@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import ast
-import difflib
 from pathlib import Path
 
 import libcst as cst
 from libcst.metadata import MetadataWrapper, PositionProvider
 
 from patchwright.discovery import DiscoveryReport
+from patchwright.patch.diff_utils import unified_diff_git
 from patchwright.patch.sync import find_paired_test_mock_spans
 from patchwright.patch.tier_a_libcst.client_and_attr import (
     _extract_module_aliases,
@@ -50,15 +50,7 @@ def _has_cross_module_global_config(
 
 
 def _unified_diff(rel_path: str, before: str, after: str) -> str:
-    diff_lines = list(
-        difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile=f"a/{rel_path}",
-            tofile=f"b/{rel_path}",
-        )
-    )
-    return "".join(diff_lines)
+    return unified_diff_git(rel_path, before, after)
 
 
 def build_tier_a_patch_plan(
@@ -121,7 +113,7 @@ def build_tier_a_patch_plan(
         if not fpath.is_file():
             skipped_ids.extend(s.call_id for s in sites)
             continue
-        original_text = fpath.read_text(encoding="utf-8")
+        original_text = fpath.read_bytes().decode("utf-8")
         try:
             module = cst.parse_module(original_text)
         except cst.ParserSyntaxError:

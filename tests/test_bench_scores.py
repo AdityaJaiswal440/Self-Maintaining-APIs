@@ -317,3 +317,11 @@ def test_no_run_without_docker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bench, "find_image", no_docker)
     monkeypatch.setattr(bench, "run_case", lambda *_: pytest.fail("must not start"))
     assert CliRunner().invoke(app, ["bench", "run"]).exit_code == 2
+
+
+def test_empty_suite_fails_with_bench_error(
+    small_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bench, "run_case", lambda *_: pytest.fail("must not start"))
+    with pytest.raises(bench.BenchError, match="No benchmark cases found"):
+        bench.run_suite(small_repo, "holdout", 1)

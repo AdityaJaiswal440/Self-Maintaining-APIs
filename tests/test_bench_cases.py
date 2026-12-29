@@ -200,6 +200,7 @@ def test_extra_fields_of_expected_yaml(
     ("test_text", "diagnosis", "how", "passed"),
     [
         ("assert method\n", "NONE", "fixed by the engine", True),
+        ("assert method\n", "STALE_MOCK", "detected by L2", True),  # and repaired in the PR
         ("assert source\n", "STALE_MOCK", "detected by L2", False),  # but not fixed in the PR
         ("assert source\n", "NONE", "missed by L2", False),
         ("assert source\n", "AMBIGUOUS", "missed by L2", False),
