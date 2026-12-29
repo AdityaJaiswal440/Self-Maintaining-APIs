@@ -1,0 +1,6 @@
+case_id: O10
+vendor: openai
+class: dynamic_untraceable
+expected_action: GUIDED_ISSUE
+expected_pr_draft: false
+expected_files: []

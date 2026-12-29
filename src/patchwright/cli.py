@@ -1,5 +1,6 @@
 """Typer CLI entrypoint for Patchwright."""
 
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -591,13 +592,26 @@ def registry_draft(
 @bench_app.command("run")
 def bench_run(
     suite: Annotated[
-        str, typer.Option("--suite", help="Benchmark suite: dev | holdout | all.")
+        str, typer.Option("--suite", help="Benchmark suite. Only dev for now.")
     ] = "dev",
-    seeds: Annotated[int, typer.Option("--seeds", help="Seeds per case.")] = 3,
+    seeds: Annotated[int, typer.Option("--seeds", min=1, help="Runs per case.")] = 1,
 ) -> None:
-    """Run offline benchmark cases and record metrics to eval_ledger.sqlite."""
-    typer.echo(f"Benchmark run not yet implemented (suite={suite}, seeds={seeds}).")
-    raise typer.Exit(code=1)
+    """Run the benchmark cases and save the scores. Exit code 1 means an unsafe PR."""
+    root = Path(__file__).resolve().parents[2]
+    if suite != "dev" or not (root / "evals" / "runner" / "bench.py").is_file():
+        typer.echo("Only `--suite dev` works, and only in a checkout of the repository.", err=True)
+        raise typer.Exit(code=2)
+    sys.path.insert(0, str(root))  # evals/ is not part of the installed package
+    from evals.runner.bench import BenchError, run_suite
+
+    try:
+        safe = run_suite(root, suite, seeds)
+    except BenchError as exc:
+        typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if not safe:
+        typer.secho("Unsafe Auto-PR Escape Rate is above 0%.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
 
 
 @bench_app.command("select-local")

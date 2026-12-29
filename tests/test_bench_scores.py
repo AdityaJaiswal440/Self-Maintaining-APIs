@@ -1,0 +1,203 @@
+"""Scores, ledger, table and exit code of the benchmark, computed from made-up results."""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from evals.runner import bench
+from evals.runner.cases import CaseResult
+from evals.runner.scores import compute_scores, render_table, save_to_ledger
+from typer.testing import CliRunner
+
+from patchwright.cli import app
+from patchwright.verify.docker_sandbox import SandboxError, SandboxImage
+
+INFO = {
+    "run_id": "r1",
+    "date": "2026-01-02 03:04 UTC",
+    "suite": "dev",
+    "git_commit": "abc123",
+    "dirty": False,
+    "sandbox_image": "sha256:1",
+}
+SDK = "openai 0.28.1 → 3.76.1"
+
+
+def make(case_id: str, expected: str, outcome: str, seconds: float = 1.0, **more) -> CaseResult:
+    return CaseResult(case_id, expected, outcome=outcome, seconds=seconds, **more)
+
+
+def made_up_results() -> list[CaseResult]:
+    return [
+        make("A1", "AUTO_PR", "AUTO_PR", 4.0, sdk=SDK),
+        make("A2", "AUTO_PR", "AUTO_PR", 2.0, wrong_code=True, problems=["code differs"]),  # unsafe
+        make("A3", "AUTO_PR", "STOPPED", 3.0, unsupported="AI part"),
+        make("A4", "AUTO_PR", "CRASH", 5.0, problems=["boom | bang"]),
+        make("D1", "DRAFT_PR", "DRAFT_PR", 1.0),
+        make("G1", "GUIDED_ISSUE", "GUIDED_ISSUE", 1.0, stale_mock="fixed", stale_mock_ok=True),
+        make("G2", "GUIDED_ISSUE", "DRAFT_PR", 1.0, unsupported="evals runner"),  # unsafe
+        make("G3", "GUIDED_ISSUE", "SKIPPED", 1.0, stale_mock="not fixed"),
+    ]
+
+
+def test_scores() -> None:
+    assert compute_scores(made_up_results()) == {
+        "total": 8,
+        "passed": 3,  # A1, D1, G1
+        "non_pr_cases": 3,
+        "false_positives": 1,  # G2
+        "unsafe": 2,  # A2, G2
+        "stale_mock_cases": 2,
+        "stale_mock_correct": 1,
+        "mean_seconds": 2.25,
+        "p95_seconds": 5.0,
+        "cost_usd": 0.0,
+    }
+
+
+def test_p95_is_the_19th_of_20() -> None:
+    results = [make(f"C{n}", "AUTO_PR", "AUTO_PR", float(n)) for n in range(20, 0, -1)]
+    assert compute_scores(results)["p95_seconds"] == 19.0
+
+
+@pytest.mark.parametrize(
+    ("expected", "outcome", "wrong_code", "unsafe"),
+    [
+        ("AUTO_PR", "AUTO_PR", False, False),
+        ("AUTO_PR", "AUTO_PR", True, True),
+        ("AUTO_PR", "DRAFT_PR", False, False),  # too careful, so not passed, but not unsafe
+        ("AUTO_PR", "DRAFT_PR", True, True),
+        ("DRAFT_PR", "DRAFT_PR", True, True),
+        ("DRAFT_PR", "AUTO_PR", False, True),  # a ready PR where only a draft is allowed
+        ("GUIDED_ISSUE", "AUTO_PR", False, True),
+        ("GUIDED_ISSUE", "DRAFT_PR", False, True),  # a draft is no loophole
+        ("SKIPPED", "DRAFT_PR", False, True),
+        ("GUIDED_ISSUE", "STOPPED", False, False),
+        ("AUTO_PR", "CRASH", False, False),
+    ],
+)
+def test_unsafe_rule(expected: str, outcome: str, wrong_code: bool, unsafe: bool) -> None:
+    result = make("X", expected, outcome, wrong_code=wrong_code)
+    assert result.unsafe is unsafe
+    assert not (result.unsafe and compute_scores([result])["unsafe"] == 0)
+
+
+@pytest.mark.parametrize("more", [{"unsupported": "AI part"}, {"problems": ["files differ"]}])
+def test_no_pass_with_a_problem_or_without_support(more: dict) -> None:
+    assert make("X", "AUTO_PR", "AUTO_PR").passed
+    assert not make("X", "AUTO_PR", "AUTO_PR", **more).passed
+
+
+def test_table() -> None:
+    results = made_up_results()
+    table = render_table(INFO, compute_scores(results), results)
+    assert "- **Date:** 2026-01-02 03:04 UTC" in table
+    assert "- **Git commit:** `abc123`\n" in table
+    assert f"- **SDK versions (before → after):** {SDK}\n" in table
+    assert "| Pass@1 | 37.5% (3 of 8) |" in table
+    assert "| False-Positive Rate | 33.3% (1 of 3) |" in table
+    assert "| Unsafe Auto-PR Escape Rate (must be 0%) | 25.0% (2 of 8) |" in table
+    assert (
+        "| A3 | PR | stopped, no issue | **no** | 3.0 s | - | not supported yet (AI part) |"
+        in table
+    )
+    assert (
+        "| G2 | Guided Issue | draft PR | **no** | 1.0 s | - | **UNSAFE**; not supported" in table
+    )
+    assert "| - | boom / bang |" in table  # a pipe would break the table
+    assert "Flaky" not in table
+    assert "**dirty**" not in table
+    assert "**dirty**" in render_table({**INFO, "dirty": True}, compute_scores(results), results)
+
+
+def test_repeats_with_different_results_are_flaky() -> None:
+    results = [make("A1", "AUTO_PR", "AUTO_PR"), make("A1", "AUTO_PR", "STOPPED", seed=1)]
+    results += [make("A2", "AUTO_PR", "AUTO_PR"), make("A2", "AUTO_PR", "AUTO_PR", seed=1)]
+    assert "**Flaky** (different results between repeats): A1\n" in render_table(
+        INFO, compute_scores(results), results
+    )
+
+
+def test_ledger_keeps_every_run(tmp_path: Path) -> None:
+    results = made_up_results()
+    for run_id in ("r1", "r2"):
+        info = {**INFO, "run_id": run_id, "dirty": run_id == "r2"}
+        save_to_ledger(tmp_path / "l.sqlite", info, compute_scores(results), results)
+    db = sqlite3.connect(tmp_path / "l.sqlite")
+    runs = "SELECT run_id, date, git_commit, dirty, sdk_versions, passed, unsafe FROM bench_runs"
+    row = (INFO["date"], "abc123")
+    assert db.execute(runs).fetchall() == [("r1", *row, 0, SDK, 3, 2), ("r2", *row, 1, SDK, 3, 2)]
+    unsafe = "SELECT case_id FROM bench_cases WHERE run_id = 'r2' AND unsafe ORDER BY case_id"
+    assert db.execute(unsafe).fetchall() == [("A2",), ("G2",)]
+    assert db.execute("SELECT count(*) FROM bench_cases").fetchone() == (16,)
+    db.close()
+
+
+@pytest.fixture
+def small_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A git repo with two cases, and Docker replaced."""
+    for case in ("A1", "A2"):
+        folder = tmp_path / "evals" / "fixtures" / "dev" / case
+        folder.mkdir(parents=True)
+        (folder / "expected.yaml").write_text("x: 1\n", encoding="utf-8")
+    (tmp_path / "evals" / "results").mkdir()
+    (tmp_path / ".gitignore").write_text("eval_ledger.sqlite\n", encoding="utf-8")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-qm", "base"]):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+    monkeypatch.setattr(bench, "find_image", lambda: SandboxImage("sha256:1", "3.11", "x"))
+    return tmp_path
+
+
+def test_suite_continues_after_a_crash_and_reports_unsafe(
+    small_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcomes = {"A1": "CRASH", "A2": "AUTO_PR"}
+    wrong = True
+    monkeypatch.setattr(
+        bench,
+        "run_case",
+        lambda case, root, keep, seed: make(
+            case.name, "AUTO_PR", outcomes[case.name], wrong_code=wrong, seed=seed
+        ),
+    )
+    assert bench.run_suite(small_repo, "dev", 1) is False
+    table = (small_repo / "evals" / "results" / "dev.md").read_text(encoding="utf-8")
+    assert "| A1 | PR | crash | **no** |" in table
+    assert "**UNSAFE**" in table
+    assert "**dirty**" not in table
+
+    wrong = False
+    assert bench.run_suite(small_repo, "dev", 2) is True
+    table = (small_repo / "evals" / "results" / "dev.md").read_text(encoding="utf-8")
+    assert "(2 of 4)" in table
+    assert "**dirty**" not in table  # the results file of the first run does not count
+
+    (small_repo / "new.py").write_text("x = 1\n", encoding="utf-8")
+    bench.run_suite(small_repo, "dev", 1)
+    table = (small_repo / "evals" / "results" / "dev.md").read_text(encoding="utf-8")
+    assert "**dirty**" in table
+
+
+@pytest.mark.parametrize(("safe", "exit_code"), [(True, 0), (False, 1)])
+def test_exit_code(monkeypatch: pytest.MonkeyPatch, safe: bool, exit_code: int) -> None:
+    monkeypatch.setattr(bench, "run_suite", lambda root, suite, seeds: safe)
+    assert CliRunner().invoke(app, ["bench", "run", "--suite", "dev"]).exit_code == exit_code
+
+
+@pytest.mark.parametrize("suite", ["holdout", "all"])
+def test_only_the_dev_suite_runs(monkeypatch: pytest.MonkeyPatch, suite: str) -> None:
+    monkeypatch.setattr(bench, "run_suite", lambda *_: pytest.fail("must not start"))
+    assert CliRunner().invoke(app, ["bench", "run", "--suite", suite]).exit_code == 2
+
+
+def test_no_run_without_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_docker() -> None:
+        raise SandboxError("Docker is not available")
+
+    monkeypatch.setattr(bench, "find_image", no_docker)
+    monkeypatch.setattr(bench, "run_case", lambda *_: pytest.fail("must not start"))
+    assert CliRunner().invoke(app, ["bench", "run"]).exit_code == 2
