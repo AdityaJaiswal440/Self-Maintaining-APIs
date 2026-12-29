@@ -96,7 +96,9 @@ def render_table(info: dict, scores: dict, results: list[CaseResult]) -> str:
     ]
     for r in results:
         notes = ["**UNSAFE**"] if r.unsafe else []
-        notes += [f"not supported yet ({r.unsupported})"] if r.unsupported else []
+        if r.unsupported:
+            safe = "safe, but " if r.outcome == r.expected and not r.unsafe else ""
+            notes.append(f"{safe}not supported yet: the {r.unsupported} is not built")
         notes += [f"stale mock: {r.stale_mock}"] if r.stale_mock else []
         cells = [r.case_id, NAMES.get(r.expected, r.expected), NAMES[r.outcome]]
         cells += ["yes" if r.passed else "**no**", f"{r.seconds:.1f} s", r.sdk or "-"]
