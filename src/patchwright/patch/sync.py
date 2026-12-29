@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-import difflib
 from pathlib import Path
 
 import libcst as cst
 
+from patchwright.patch.diff_utils import apply_unified_diff_text, unified_diff_git
 from patchwright.schemas import (
     AuthorizedSpan,
     ChangeSpec,
@@ -16,6 +16,7 @@ from patchwright.schemas import (
     PatchPlan,
     PatchRole,
 )
+from patchwright.scoping.versions import iter_repo_files
 
 _MOCK_PATCH_TARGET_MAP: dict[str, str] = {
     "openai.ChatCompletion.create": "openai.resources.chat.completions.Completions.create",
@@ -53,15 +54,13 @@ def find_paired_test_mock_spans(repo_root: Path, spec: ChangeSpec) -> list[Autho
 
     root = repo_root.resolve()
     spans: list[AuthorizedSpan] = []
-    for py_file in sorted(root.rglob("*.py")):
-        if any(part.startswith(".") or part in {"venv", "node_modules"} for part in py_file.parts):
-            continue
+    for py_file in iter_repo_files(root, suffix=".py"):
         rel = py_file.relative_to(root).as_posix()
         if not _is_test_file(rel):
             continue
         try:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        except SyntaxError:
+            tree = ast.parse(py_file.read_bytes())
+        except (OSError, SyntaxError):
             continue
 
         matched_lines: list[tuple[int, int]] = []
@@ -173,46 +172,66 @@ def apply_proactive_test_sync(
         return plan
 
     root = repo_root.resolve()
-    existing_patch_files = {p.file for p in plan.patches}
+    patch_by_file: dict[str, int] = {p.file: idx for idx, p in enumerate(plan.patches)}
+    patches = list(plan.patches)
     extra_patches: list[FilePatch] = []
+    paired_rule_ids = [r.rule_id for r in paired_rules]
+    modified = False
 
-    for py_file in sorted(root.rglob("*.py")):
-        if any(part.startswith(".") or part in {"venv", "node_modules"} for part in py_file.parts):
-            continue
+    for py_file in iter_repo_files(root, suffix=".py"):
         rel = py_file.relative_to(root).as_posix()
-        if not _is_test_file(rel) or rel in existing_patch_files:
+        if not _is_test_file(rel):
             continue
-        original = py_file.read_text(encoding="utf-8")
+        original = py_file.read_bytes().decode("utf-8")
+        existing_idx = patch_by_file.get(rel)
+        base_text = original
+        if existing_idx is not None:
+            existing_patch = patches[existing_idx]
+            if not existing_patch.hunks:
+                continue
+            try:
+                base_text = apply_unified_diff_text(original, existing_patch.hunks)
+            except ValueError:
+                continue
+
         try:
-            module = cst.parse_module(original)
+            module = cst.parse_module(base_text)
         except cst.ParserSyntaxError:
             continue
 
         tx = _PairedTestSyncTransformer(paired_rules)
         updated = module.visit(tx)
-        if not tx.changed or updated.code == original:
+        if not tx.changed or updated.code == base_text:
             continue
 
         ast.parse(updated.code)
-        diff = "".join(
-            difflib.unified_diff(
-                original.splitlines(keepends=True),
-                updated.code.splitlines(keepends=True),
-                fromfile=f"a/{rel}",
-                tofile=f"b/{rel}",
-            )
-        )
-        extra_patches.append(
-            FilePatch(
-                file=rel,
-                kind="libcst_transform",
-                rule_id=",".join(r.rule_id for r in paired_rules),
-                hunks=[diff],
-                role=PatchRole.TEST_MOCK,
-                tier="A_deterministic",
-            )
-        )
+        diff = unified_diff_git(rel, original, updated.code)
+        if not diff:
+            continue
 
-    if not extra_patches:
+        if existing_idx is not None:
+            existing = patches[existing_idx]
+            existing_ids = [r for r in (existing.rule_id or "").split(",") if r]
+            merged_ids = list(dict.fromkeys([*existing_ids, *paired_rule_ids]))
+            patches[existing_idx] = existing.model_copy(
+                update={
+                    "hunks": [diff],
+                    "rule_id": ",".join(merged_ids),
+                }
+            )
+            modified = True
+        else:
+            extra_patches.append(
+                FilePatch(
+                    file=rel,
+                    kind="libcst_transform",
+                    rule_id=",".join(paired_rule_ids),
+                    hunks=[diff],
+                    role=PatchRole.TEST_MOCK,
+                    tier="A_deterministic",
+                )
+            )
+
+    if not extra_patches and not modified:
         return plan
-    return plan.model_copy(update={"patches": [*plan.patches, *extra_patches]})
+    return plan.model_copy(update={"patches": [*patches, *extra_patches]})

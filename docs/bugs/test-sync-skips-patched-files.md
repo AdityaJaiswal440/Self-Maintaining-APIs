@@ -3,7 +3,8 @@
 **Where:** `apply_proactive_test_sync` in `src/patchwright/patch/sync.py`, line 183
 (`rel in existing_patch_files`).
 
-**Status:** open. `sync.py` was not changed. Dev case S12 shows the problem.
+**Status:** fixed on `fix/l2-mock-repair` in `apply_proactive_test_sync` (`src/patchwright/patch/sync.py`).
+Previously `sync.py` skipped files in `existing_patch_files`, which dev case S12 exposed.
 
 ## What goes wrong
 

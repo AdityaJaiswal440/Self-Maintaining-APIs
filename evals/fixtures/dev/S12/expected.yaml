@@ -1,6 +1,6 @@
 case_id: S12
 vendor: stripe
-class: stale_mock_repaired_by_l2
+class: stale_mock_in_patched_test_file
 expected_action: AUTO_PR
 expected_pr_draft: false
 expected_stale_mock: STALE_MOCK_RESOLVED

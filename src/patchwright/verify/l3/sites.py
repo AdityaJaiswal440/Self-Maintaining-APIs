@@ -143,6 +143,8 @@ def _parse_hunks(diff: str) -> list[_Hunk] | None:
     hunks: list[_Hunk] = []
     old_left = new_left = 0
     for raw in diff.splitlines(keepends=True):
+        if raw.startswith("\\"):
+            continue
         if old_left or new_left:
             marker = raw[0]
             if marker not in " +-":

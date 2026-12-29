@@ -68,11 +68,29 @@ def test_good_migration_passes_and_writes_a_pr_body(tmp_path: Path) -> None:
     assert started_marker(run_dir / "l3_recorder" / "recorded_http.jsonl").is_file()
 
 
-def test_a_mock_repaired_by_l2_is_in_the_diff(tmp_path: Path) -> None:
+def test_a_mock_repaired_by_l2_is_in_the_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from patchwright import cli
+
+    # Bypass proactive sync so real Docker L2 hits and repairs the stale mock in S12.
+    monkeypatch.setattr(cli, "apply_proactive_test_sync", lambda **kw: kw["plan"])
     run_dir = full_verify("S12", tmp_path)
     l2 = json.loads((run_dir / "l2_result.json").read_text(encoding="utf-8"))
     assert l2["status"] == "STALE_MOCK_RESOLVED"
     copy = tmp_path / "merged"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "S12"), str(copy)], check=True)
+    patch = str((run_dir / "diff.patch").resolve())
+    subprocess.run(["git", "-C", str(copy), "apply", patch], check=True)
+    for name in ("payments.py", "test_payments.py"):
+        assert (copy / name).read_text() == (DEV / "S12" / "oracle" / name).read_text()
+
+
+def test_s12_proactive_sync_fixes_patched_test_file(tmp_path: Path) -> None:
+    run_dir = full_verify("S12", tmp_path)
+    l2 = json.loads((run_dir / "l2_result.json").read_text(encoding="utf-8"))
+    assert l2["status"] == "L2_PASS"
+    copy = tmp_path / "merged_proactive"
     subprocess.run(["git", "clone", "-q", str(tmp_path / "S12"), str(copy)], check=True)
     patch = str((run_dir / "diff.patch").resolve())
     subprocess.run(["git", "-C", str(copy), "apply", patch], check=True)

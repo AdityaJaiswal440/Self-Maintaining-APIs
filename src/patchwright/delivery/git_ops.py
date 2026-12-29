@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from patchwright.orchestrator import PatchwrightError, ensure_clean_git_repo
+from patchwright.patch.diff_utils import split_lines_keepends
 from patchwright.schemas import ChangeSpec, PatchPlan, PatchRole
 
 BOT_NAME = "patchwright[bot]"
@@ -43,12 +44,17 @@ def compute_idempotency_key(
 
 
 def _run_git(cwd: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
-        input=input_text,
+        input=input_text.encode("utf-8") if input_text is not None else None,
         capture_output=True,
-        text=True,
         check=False,
+    )
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=proc.stdout.decode("utf-8", errors="replace"),
+        stderr=proc.stderr.decode("utf-8", errors="replace"),
     )
 
 
@@ -141,7 +147,7 @@ def apply_patch_plan(worktree: Path, plan: PatchPlan) -> list[str]:
             target = _validate_rel_path(worktree, patch.file)
             if not target.is_file():
                 raise GitDeliveryError(f"Target file does not exist for structured edit: {patch.file}")
-            lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+            lines = split_lines_keepends(target.read_bytes().decode("utf-8"))
             # Apply bottom-up to preserve line numbers across multiple edits in one file
             for edit in sorted(patch.edits, key=lambda e: e.start_line, reverse=True):
                 if edit.end_line > len(lines):
@@ -158,7 +164,7 @@ def apply_patch_plan(worktree: Path, plan: PatchPlan) -> list[str]:
                 if replacement and not replacement.endswith("\n"):
                     replacement += "\n"
                 lines[edit.start_line - 1 : edit.end_line] = replacement.splitlines(keepends=True)
-            target.write_text("".join(lines), encoding="utf-8")
+            target.write_bytes("".join(lines).encode("utf-8"))
             modified.add(patch.file)
     return sorted(modified)
 

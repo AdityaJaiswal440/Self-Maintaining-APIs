@@ -4,7 +4,6 @@ Test files are parsed, never imported. Anything that is not clear-cut is AMBIGUO
 """
 
 import ast
-import difflib
 import posixpath
 import re
 from collections.abc import Iterator
@@ -13,6 +12,8 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 import libcst as cst
+
+from patchwright.patch.diff_utils import unified_diff_git
 
 # The engine's own mock rewriter is reused so that both passes follow exactly the same rules.
 from patchwright.patch.sync import (
@@ -381,7 +382,7 @@ def authorized_rewrites(
         return {}
     rewrites = {}
     for file in sorted({span.file for span in diagnosis.stale_assertions}):
-        old = (repo / file).read_bytes().decode()
+        old = (repo / file).read_bytes().decode("utf-8")
         rewriter = _PairedTestSyncTransformer(spec.deterministic_codemod_rule)
         new = cst.parse_module(old).visit(rewriter).code
         old_lines, new_lines = old.splitlines(), new.splitlines()
@@ -395,14 +396,12 @@ def authorized_rewrites(
 
 
 def make_test_patch(repo: Path, file: str, new: str) -> FilePatch:
-    old = (repo / file).read_bytes().decode()
-    diff = difflib.unified_diff(
-        old.splitlines(keepends=True), new.splitlines(keepends=True), f"a/{file}", f"b/{file}"
-    )
+    old = (repo / file).read_bytes().decode("utf-8")
+    diff = unified_diff_git(file, old, new)
     return FilePatch(
         file=file,
         kind="libcst_transform",
-        hunks=["".join(diff)],
+        hunks=[diff],
         role=PatchRole.TEST_MOCK,
         tier="A_deterministic",
     )

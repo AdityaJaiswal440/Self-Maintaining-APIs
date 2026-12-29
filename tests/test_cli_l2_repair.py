@@ -55,7 +55,7 @@ def commit(repo: Path) -> None:
 
 def repair_mock(worktree: Path) -> list[FilePatch]:
     """The repair L2 proposes: the old parameter in the mock check gets its new name."""
-    text = (worktree / "test_payments.py").read_text(encoding="utf-8")
+    text = (worktree / "test_payments.py").read_bytes().decode("utf-8")
     assert text.count("source=") == 1  # the engine has already changed the direct call
     return [make_test_patch(worktree, "test_payments.py", text.replace("source=", "payment_method="))]
 
@@ -91,6 +91,9 @@ def run(
     monkeypatch.setattr(cli, "run_l1", lambda *a: L1Result(ruff=ok, types=ok, legacy_symbols=ok))
     monkeypatch.setattr(cli, "run_l2", run_l2)
     monkeypatch.setattr(cli, "collect_recorded_requests", recorder)
+    if l2_status == "STALE_MOCK_RESOLVED":
+        # Simulate a stale mock that proactive sync could not catch before L2 ran.
+        monkeypatch.setattr(cli, "apply_proactive_test_sync", lambda **kw: kw["plan"])
     runs = repo.parent / "runs"
     args = ["run", "--repo", str(repo), "--specs", SPEC, "--dry-run", "--full-verify"]
     outcome = CliRunner().invoke(cli.app, [*args, "--runs-dir", str(runs)])
@@ -176,3 +179,52 @@ def test_a_normal_pass_gives_the_same_diff_as_before(
     assert outcome.exit_code == 0, outcome.output
     assert (run_dir / "diff.patch").read_bytes() == (engine_run / "diff.patch").read_bytes()
     assert "test_mock" not in (run_dir / "pr_body.md").read_text(encoding="utf-8")
+
+
+def test_l2_repair_with_ruff_error_fails_closed(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stripe_py: Path,  # noqa: F811
+) -> None:
+    def bad_repair(worktree: Path) -> list[FilePatch]:
+        text = (worktree / "test_payments.py").read_text(encoding="utf-8")
+        new = "import unused_module\n" + text.replace("source=", "payment_method=")
+        return [make_test_patch(worktree, "test_payments.py", new)]
+
+    outcome, run_dir, recorded = run(
+        repo, monkeypatch, stripe_py, "STALE_MOCK_RESOLVED", bad_repair
+    )
+    assert outcome.exit_code == 1
+    assert not (run_dir / "pr_body.md").exists()
+    assert recorded == []
+    last = json.loads((run_dir / "state.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert last["to_state"] == "FAIL_CLOSED_ABORT"
+    assert "L1 static check failed" in last["reason"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        CLOSE_TEST.replace("\n", "\r\n"),
+        CLOSE_TEST.rstrip("\n"),
+    ],
+    ids=["crlf", "no-eof-newline"],
+)
+def test_l2_repair_works_with_crlf_and_no_eof_newline(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stripe_py: Path,  # noqa: F811
+    content: str,
+) -> None:
+    (repo / "test_payments.py").write_bytes(content.encode("utf-8"))
+    commit(repo)
+    outcome, run_dir, _ = run(repo, monkeypatch, stripe_py, "STALE_MOCK_RESOLVED", repair_mock)
+    assert outcome.exit_code == 0, outcome.output
+    report = json.loads((run_dir / "verification_report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] == "PASS"
+    copy = repo.parent / "merged_eol"
+    subprocess.run(["git", "clone", "-q", str(repo), str(copy)], check=True)
+    _git(copy, "apply", str((run_dir / "diff.patch").resolve()))
+    assert (copy / "test_payments.py").read_bytes() == content.replace(
+        "source=", "payment_method="
+    ).encode("utf-8")
