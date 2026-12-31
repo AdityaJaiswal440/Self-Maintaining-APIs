@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 from functools import wraps
@@ -113,8 +114,70 @@ def read_recorded_requests(jsonl_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _record_httpx_request(out_path: str, lib_name: str, httpx_mod: Any, request: Any) -> Any:
+    url_str = str(request.url)
+    hdrs = dict(request.headers)
+    ct = str(hdrs.get("content-type", ""))
+    body_obj = _decode_body(request.content, content_type=ct)
+    _record_entry(
+        out_path,
+        {
+            "library": lib_name,
+            "method": str(request.method).upper(),
+            "url": url_str,
+            "headers": _scrub_headers(hdrs),
+            "body": body_obj,
+            "encoding": _body_encoding(request.content, ct),
+        },
+    )
+    return httpx_mod.Response(
+        status_code=200,
+        json=_canned_payload_for(url_str),
+        request=request,
+    )
+
+
+def _install_httpx_hooks(mod_name: str, out_path: str, restore_callbacks: list[Any]) -> None:
+    try:
+        httpx_mod = importlib.import_module(mod_name)
+    except ImportError:
+        return
+
+    client_cls = getattr(httpx_mod, "Client", None)
+    if client_cls is not None and hasattr(client_cls, "send"):
+        orig_send = client_cls.send
+
+        @wraps(orig_send)
+        def _wrapped_sync_send(self: Any, request: Any, **kwargs: Any) -> Any:
+            if _is_target_url(str(request.url)):
+                if hasattr(request, "read"):
+                    request.read()
+                return _record_httpx_request(out_path, mod_name, httpx_mod, request)
+            return orig_send(self, request, **kwargs)
+
+        client_cls.send = _wrapped_sync_send
+        restore_callbacks.append(lambda cls=client_cls, fn=orig_send: setattr(cls, "send", fn))
+
+    async_client_cls = getattr(httpx_mod, "AsyncClient", None)
+    if async_client_cls is not None and hasattr(async_client_cls, "send"):
+        orig_async_send = async_client_cls.send
+
+        @wraps(orig_async_send)
+        async def _wrapped_async_send(self: Any, request: Any, **kwargs: Any) -> Any:
+            if _is_target_url(str(request.url)):
+                if hasattr(request, "aread"):
+                    await request.aread()
+                return _record_httpx_request(out_path, mod_name, httpx_mod, request)
+            return await orig_async_send(self, request, **kwargs)
+
+        async_client_cls.send = _wrapped_async_send
+        restore_callbacks.append(
+            lambda cls=async_client_cls, fn=orig_async_send: setattr(cls, "send", fn)
+        )
+
+
 def pytest_configure(config: Any) -> None:
-    """Install offline HTTP recording/stub hooks on requests/httpx when enabled via env vars."""
+    """Install offline HTTP recording/stub hooks on requests/httpx/httpx2 when enabled."""
     out_path = os.environ.get("PATCHWRIGHT_RECORDER_OUT", "").strip()
     stub_mode = os.environ.get("PATCHWRIGHT_RECORDER_STUB", "").strip() == "1"
     if not out_path or not stub_mode:
@@ -165,43 +228,8 @@ def pytest_configure(config: Any) -> None:
     except ImportError:
         pass
 
-    try:
-        import httpx
-
-        orig_httpx_send = httpx.Client.send
-
-        @wraps(orig_httpx_send)
-        def _wrapped_httpx_send(self: Any, request: Any, **kwargs: Any) -> Any:
-            url_str = str(request.url)
-            if _is_target_url(url_str):
-                hdrs = dict(request.headers)
-                body_obj = _decode_body(
-                    request.content, content_type=str(hdrs.get("content-type", ""))
-                )
-                _record_entry(
-                    out_path,
-                    {
-                        "library": "httpx",
-                        "method": str(request.method).upper(),
-                        "url": url_str,
-                        "headers": _scrub_headers(hdrs),
-                        "body": body_obj,
-                        "encoding": _body_encoding(
-                            request.content, str(hdrs.get("content-type", ""))
-                        ),
-                    },
-                )
-                return httpx.Response(
-                    status_code=200,
-                    json=_canned_payload_for(url_str),
-                    request=request,
-                )
-            return orig_httpx_send(self, request, **kwargs)
-
-        httpx.Client.send = _wrapped_httpx_send  # type: ignore[method-assign]
-        restore_callbacks.append(lambda: setattr(httpx.Client, "send", orig_httpx_send))
-    except ImportError:
-        pass
+    for httpx_mod_name in ("httpx", "httpx2"):
+        _install_httpx_hooks(httpx_mod_name, out_path, restore_callbacks)
 
     config._patchwright_recorder_restores = restore_callbacks
     marker = started_marker(Path(out_path))
