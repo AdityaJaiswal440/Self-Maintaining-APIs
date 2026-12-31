@@ -1026,6 +1026,17 @@ class PythonAdapter:
                     swallowed_try=swallowed,
                     ambiguous_wrapper=amb_wrap,
                 )
+                # Direct instantiation of a renamed import (e.g., openai.error.RateLimitError(...))
+                # cannot be safely auto-migrated because openai>=1.0 HTTP status error constructors
+                # require keyword-only `response` and `body` arguments.
+                calls_renamed_import = any(
+                    rule.kind == RuleKind.RENAME_IMPORT
+                    and rule.rule_id in matched
+                    for _sp, rule in all_rules
+                )
+                if calls_renamed_import:
+                    conf = min(conf, 0.45)
+
                 cid = compute_call_id(mod.rel_path, node.lineno, node.col_offset, symbol_path)
                 span = Span(
                     file=mod.rel_path,

@@ -2,7 +2,7 @@
 
 **Where:** `evals/fixtures/dev/O04/oracle/errors.py`, line 16. The engine produces the same line.
 
-**Status:** open. Nothing was changed; the fixture and the engine are yours.
+**Status:** fixed. Updated `O04` `repo/errors.py` and `oracle/errors.py` to re-raise cleanly instead of instantiating `RateLimitError("rate limited")`, and updated `python_adapter.py` so direct `ast.Call` instantiations of `RENAME_IMPORT` targets clamp confidence (`<= 0.45`) and route to a Guided Issue.
 
 ## What goes wrong
 

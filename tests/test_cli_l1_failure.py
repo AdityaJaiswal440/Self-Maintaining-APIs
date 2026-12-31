@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -22,9 +21,20 @@ def test_l1_failure_is_saved_and_explained(
     old_openai_py: Path,  # noqa: F811
     openai_py: Path,  # noqa: F811
 ) -> None:
-    """O04 really fails L1: `RateLimitError("...")` lacks two arguments in openai 1.x."""
+    """When pyright fails only on the target SDK, L1 saves and explains why."""
     repo = tmp_path / "repo"
-    shutil.copytree(DEV / "O04" / "repo", repo)
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("openai==0.28.1\n", encoding="utf-8")
+    (repo / "chat.py").write_text(
+        'import openai\n\n'
+        'def ask():\n'
+        '    return openai.ChatCompletion.create(\n'
+        '        model="gpt-4",\n'
+        '        messages=[{"role": "user", "content": "hi"}],\n'
+        '        nonexistent_kwarg=123,\n'
+        '    )\n',
+        encoding="utf-8",
+    )
     _git(repo, "init", "-b", "main")
     _git(repo, "add", ".")
     _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "base")
@@ -40,7 +50,7 @@ def test_l1_failure_is_saved_and_explained(
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     saved = json.loads((run_dir / "l1_result.json").read_text(encoding="utf-8"))
     assert "L1 static check failed" in report
-    assert "pyright" in report and "errors.py:16 reportCallIssue" in report
+    assert "pyright" in report and "chat.py" in report
     assert "legacy_symbols" not in report  # only what failed
     assert not saved["types"]["ok"] and saved["ruff"]["ok"]
     assert "reportCallIssue" in saved["types"]["summary"]
