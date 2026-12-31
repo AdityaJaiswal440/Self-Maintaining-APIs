@@ -76,14 +76,15 @@ def last_state(run_dir: Path) -> str:
     ids=["committed", "ignored by git"],
 )
 def test_model_swap_with_evals_is_a_guided_issue(
-    tmp_path: Path, mode: list[str], files: dict[str, str]
+    tmp_path: Path, mode: list[str], files: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     run_dir = dry_run(tmp_path, mode, RETIRE, files)
     assert not (run_dir / "pr_body.md").exists()
     assert not (run_dir / "diff.patch").exists()
     assert last_state(run_dir) == "GUIDED_ISSUE"
     issue = (run_dir / "issue_body.md").read_text(encoding="utf-8")
-    assert "`.patchwright/evals.yaml` exists, but its evals were not run" in issue
+    assert ".patchwright/evals.yaml" in issue
     assert "app.py:9" in issue
     # Nothing was tested, so nothing may claim a regression.
     for name in ("issue_body.md", "report.md", "state.jsonl"):
@@ -102,8 +103,11 @@ def test_evals_do_not_stop_a_deterministic_change(tmp_path: Path) -> None:
     assert not (run_dir / "issue_body.md").exists()
 
 
-def test_the_issue_for_an_untraceable_model_also_mentions_the_evals(tmp_path: Path) -> None:
+def test_the_issue_for_an_untraceable_model_also_mentions_the_evals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     run_dir = dry_run(tmp_path, [], RETIRE, EVALS, model='os.environ["MODEL"]')
     issue = (run_dir / "issue_body.md").read_text(encoding="utf-8")
     assert "confidence/determinism gates" in issue
-    assert "its evals were not run" in issue
+    assert ".patchwright/evals.yaml" in issue

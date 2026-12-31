@@ -20,8 +20,14 @@ from patchwright.delivery import (
     worktree_session,
 )
 from patchwright.discovery import PythonAdapter
+from patchwright.llm import LLMBudgetExhausted, LLMConfig, LLMGateway
 from patchwright.orchestrator import PatchwrightError, RunOrchestrator, ensure_clean_git_repo
-from patchwright.patch import apply_proactive_test_sync, build_tier_a_patch_plan
+from patchwright.patch import (
+    apply_proactive_test_sync,
+    build_llm_tie_breaker,
+    build_tier_a_patch_plan,
+    synthesize_tier_b_patches,
+)
 from patchwright.registry.compiler import build_registry, draft_rule
 from patchwright.registry.loader import load_specs_from_registry
 from patchwright.schemas import (
@@ -41,6 +47,7 @@ from patchwright.scoping.evaluator import (
     evaluate_applicability,
 )
 from patchwright.verify.env_prep import EnvPrepError, prepare_environments
+from patchwright.verify.eval_hook import run_eval_hook
 from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, make_result, run_l1
 from patchwright.verify.l2 import run_l2
 from patchwright.verify.l3 import (
@@ -207,11 +214,13 @@ def run(
         typer.echo(f"Skipped (0 affected call sites). Run artifacts: {orch.run_dir}")
         return
 
+    gateway = _optional_llm_gateway(orch.run_dir)
     assessment = classify_blast_radius(
         repo_root=repo,
         spec=spec,
         discovery=discovery,
         scoping_decision=decision,
+        tie_breaker=build_llm_tie_breaker(gateway) if gateway is not None else None,
     )
     orch.write_artifact("blast_radius.json", assessment.model_dump(mode="json"))
     orch.transition(
@@ -229,9 +238,14 @@ def run(
     reasons, decided_by = [], "eval_hook"
     if assessment.verdict == BlastClass.GUIDED_ISSUE_ONLY:
         reasons, decided_by = [assessment.rationale], assessment.decided_by
+
+    eval_hook = eval_hook_for(spec, repo_root=repo, gateway=gateway)
     # Checked on disk, because .patchwright/ is often ignored by git.
     if spec.nondeterministic_behavior and (repo / EVALS_FILE).is_file():
-        reasons.append(EVALS_NOT_RUN)
+        if eval_hook.status == "REGRESSION":
+            reasons.append(eval_hook.notes or "Behavioral eval regression detected.")
+        elif eval_hook.status == "UNVERIFIED":
+            reasons.append(eval_hook.notes or EVALS_NOT_RUN)
 
     if reasons:
         reason = " ".join(reasons)
@@ -261,9 +275,22 @@ def run(
     plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=discovery)
     plan = apply_proactive_test_sync(repo_root=repo, spec=spec, plan=plan)
 
+    if not plan.patches and gateway is not None and plan.authorized_spans:
+        try:
+            plan, _ = synthesize_tier_b_patches(
+                repo_root=repo,
+                spec=spec,
+                plan=plan,
+                residual_sites=matched_sites,
+                gateway=gateway,
+                rejected_dir=orch.run_dir / "rejected_patches",
+            )
+        except LLMBudgetExhausted as exc:
+            typer.echo(f"Tier-B budget exhausted: {exc}", err=True)
+
     if not plan.patches:
-        orch.abort_fail_closed("No deterministic patches produced (Tier-B required in Phase 4)")
-        typer.echo(f"Aborted (no deterministic patches). Run artifacts: {orch.run_dir}")
+        orch.abort_fail_closed("No patches produced (deterministic or Tier-B)")
+        typer.echo(f"Aborted (no patches). Run artifacts: {orch.run_dir}")
         raise typer.Exit(code=1)
 
     orch.transition(
@@ -308,7 +335,7 @@ def run(
                 )
                 raise typer.Exit(code=1)
 
-            eval_hook = eval_hook_for(spec)
+            eval_hook = eval_hook_for(spec, repo_root=repo, gateway=gateway)
             is_draft = eval_hook.status == "UNVERIFIED"
             draft_note = " Draft PR only: behaviour is unverified." if is_draft else ""
             pr_md = render_pr_body(
@@ -351,6 +378,43 @@ def run(
             envs.base_python,
             envs.target_python,
         )
+        repair_attempts = 0
+        while not l1_res.ok and gateway is not None and repair_attempts < 3:
+            repair_attempts += 1
+            orch.transition(
+                PipelineState.REPAIR_LOOP,
+                reason=f"l1_repair_attempt_{repair_attempts}",
+            )
+            try:
+                repaired_plan, _ = synthesize_tier_b_patches(
+                    repo_root=wt,
+                    spec=spec,
+                    plan=plan,
+                    residual_sites=matched_sites,
+                    gateway=gateway,
+                    failure_feedback=l1_res.failures()[:3000],
+                    rejected_dir=orch.run_dir / "rejected_patches",
+                )
+            except LLMBudgetExhausted:
+                break
+            if len(repaired_plan.patches) <= len(plan.patches):
+                continue
+            new_only = repaired_plan.model_copy(
+                update={"patches": repaired_plan.patches[len(plan.patches) :]}
+            )
+            if apply_patch_plan(wt, new_only):
+                commit_patch_plan(wt, new_only)
+                plan = repaired_plan
+                diff_text = worktree_diff(wt, base_sha)
+                l1_res = run_l1(
+                    _mig.base_repo,
+                    wt,
+                    [p.file for p in plan.patches],
+                    spec.deterministic_codemod_rule,
+                    envs.base_python,
+                    envs.target_python,
+                )
+
         orch.transition(
             PipelineState.VERIFY_L1,
             reason="full_l1_complete",
@@ -378,6 +442,39 @@ def run(
 
         orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")
         l2_res = run_l2(_mig.base_repo, wt, envs, spec, plan, orch.run_dir)
+        while (
+            l2_res.status not in ("L2_PASS", "STALE_MOCK_RESOLVED", "BASE_BROKEN")
+            and gateway is not None
+            and repair_attempts < 3
+        ):
+            repair_attempts += 1
+            orch.transition(
+                PipelineState.REPAIR_LOOP,
+                reason=f"l2_repair_attempt_{repair_attempts}",
+            )
+            try:
+                repaired_plan, _ = synthesize_tier_b_patches(
+                    repo_root=wt,
+                    spec=spec,
+                    plan=plan,
+                    residual_sites=matched_sites,
+                    gateway=gateway,
+                    failure_feedback=f"L2 {l2_res.status}: {l2_res.summary}"[:3000],
+                    rejected_dir=orch.run_dir / "rejected_patches",
+                )
+            except LLMBudgetExhausted:
+                break
+            if len(repaired_plan.patches) <= len(plan.patches):
+                continue
+            new_only = repaired_plan.model_copy(
+                update={"patches": repaired_plan.patches[len(plan.patches) :]}
+            )
+            if apply_patch_plan(wt, new_only):
+                commit_patch_plan(wt, new_only)
+                plan = repaired_plan
+                diff_text = worktree_diff(wt, base_sha)
+                l2_res = run_l2(_mig.base_repo, wt, envs, spec, plan, orch.run_dir)
+
         orch.write_artifact("l2_result.json", l2_res.model_dump(mode="json"))
         if l2_res.status not in ("L2_PASS", "STALE_MOCK_RESOLVED", "BASE_BROKEN"):
             orch.abort_fail_closed(f"L2 verification failed ({l2_res.status})")
@@ -413,6 +510,44 @@ def run(
             target_python=envs.target_python,
             recorded_requests=recorded,
         )
+        while not l3_res.ok and gateway is not None and repair_attempts < 3:
+            repair_attempts += 1
+            orch.transition(
+                PipelineState.REPAIR_LOOP,
+                reason=f"l3_repair_attempt_{repair_attempts}",
+            )
+            l3_feedback = "; ".join(
+                f"{c.method}({c.call_id}): {c.detail}" for c in l3_res.checks if not c.ok
+            )
+            try:
+                repaired_plan, _ = synthesize_tier_b_patches(
+                    repo_root=wt,
+                    spec=spec,
+                    plan=plan,
+                    residual_sites=matched_sites,
+                    gateway=gateway,
+                    failure_feedback=l3_feedback[:3000],
+                    rejected_dir=orch.run_dir / "rejected_patches",
+                )
+            except LLMBudgetExhausted:
+                break
+            if len(repaired_plan.patches) <= len(plan.patches):
+                continue
+            new_only = repaired_plan.model_copy(
+                update={"patches": repaired_plan.patches[len(plan.patches) :]}
+            )
+            if apply_patch_plan(wt, new_only):
+                commit_patch_plan(wt, new_only)
+                plan = repaired_plan
+                diff_text = worktree_diff(wt, base_sha)
+                l3_res = run_l3(
+                    spec=spec,
+                    plan=plan,
+                    patched_repo=wt,
+                    target_python=envs.target_python,
+                    recorded_requests=recorded,
+                )
+
         if recorder_warnings:
             l3_res = l3_res.model_copy(
                 update={"warnings": [*l3_res.warnings, *recorder_warnings]}
@@ -425,7 +560,7 @@ def run(
             l1_types=l1_res.types,
             l2=l2_res,
             l3=l3_res,
-            nondeterminism_eval=eval_hook_for(spec),
+            nondeterminism_eval=eval_hook_for(spec, repo_root=repo, gateway=gateway),
         )
         orch.write_artifact("verification_report.json", report.model_dump(mode="json"))
 
@@ -506,16 +641,28 @@ def apply_test_repair(
     return plan.model_copy(update={"patches": [*patches, *extra_repairs]})
 
 
-def eval_hook_for(spec: ChangeSpec) -> EvalHookResult:
-    """Eval hook result for the final gate. The evals runner is not built, so a migration with
-    nondeterministic behaviour (a model swap) stays UNVERIFIED and can only become a draft PR.
-    If the repo has evals, `run` has already ended in a Guided Issue."""
-    if spec.nondeterministic_behavior:
-        return EvalHookResult(
-            status="UNVERIFIED",
-            notes="Behaviour can change at runtime; no evals runner has verified it.",
-        )
-    return EvalHookResult(status="NOT_APPLICABLE")
+def _optional_llm_gateway(run_dir: Path) -> LLMGateway | None:
+    cfg = LLMConfig.from_env_and_toml()
+    if not cfg.model:
+        return None
+    return LLMGateway(cfg, audit_log_path=run_dir / "llm_calls.jsonl")
+
+
+def eval_hook_for(
+    spec: ChangeSpec,
+    *,
+    repo_root: Path | None = None,
+    gateway: LLMGateway | None = None,
+) -> EvalHookResult:
+    """Execute `.patchwright/evals.yaml` when present, or return UNVERIFIED/NOT_APPLICABLE."""
+    if not spec.nondeterministic_behavior:
+        return EvalHookResult(status="NOT_APPLICABLE")
+    if repo_root is not None:
+        return run_eval_hook(repo_root=repo_root, spec=spec, gateway=gateway)
+    return EvalHookResult(
+        status="UNVERIFIED",
+        notes="Behaviour can change at runtime; no evals runner has verified it.",
+    )
 
 
 def collect_recorded_requests(patched_repo: Path, run_dir: Path) -> tuple[list[dict], list[str]]:
