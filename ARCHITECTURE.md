@@ -3,7 +3,7 @@
 > **Project:** Patchwright: self-maintaining API migrations for Python repositories
 > **Version:** v1.1 architecture (post-audit remediation; 3–4 week solo build)
 > **Origin:** Y Combinator Fall 2026 RFS #13, "Self-Maintaining APIs" (Harsha Gaddipati, Slashy YC S25). The RFS claims (>30% of AWS downtime from unnoticed external changes; 50+ vendors observed) are the author's anecdotal claims and are used here as motivation, not as evidence.
-> **Conventions:** Library versions below are **floors**. The committed `uv.lock` is the real pin. Model names (`Qwen3-Coder 30B`, `Devstral Small 2 24B`, `Gemini 3.8 Flash`) are **config values**, never code constants. Confirm exact HF/AI Studio IDs on the day you pull them.
+> **Conventions:** Library versions below are **floors**. The committed `uv.lock` is the real pin. Model names (`Qwen3.6-35B-A3B`, `Qwen3.5-27B`, `Devstral Small 2 24B`, `Qwen3-Coder 30B`, `Gemini Flash`) are **config values**, never code constants. Confirm exact HF/AI Studio IDs on the day you pull them.
 > **Revision Note (v1.1):** Incorporates fixes for all P0/P1 findings from the Principal Architecture Audit plus 7 additional contract, verification, and scoping bugs identified during pre-build review (see Section 13).
 
 ---
@@ -134,7 +134,7 @@ A **customer-side CLI + GitHub Action** (with Dockerized L2 verification sandbox
 ### ADR-06: 3-Tier Model-Agnostic LLM Gateway
 - **Context:** Need $0 development, $0 public demo, and a frontier upper-bound for the proof table, with the local model still undecided.
 - **Options:** Hard-wire one provider vs. OpenAI-compatible gateway (`LiteLLM + Instructor + Pydantic`) selected by `LLM_BASE_URL/LLM_MODEL/LLM_API_KEY`.
-- **Decision:** Gateway. Tier 1 `vLLM` on the HPC lab (2×24 GB, tensor-parallel 2; 4-bit AWQ/GPTQ Marlin on Ampere SM 8.x, or AWQ/FP8 on Ada/Hopper SM 8.9+); Tier 2 Gemini free tier with token-bucket + jittered backoff + prompt caps; Tier 3 a paid frontier model for a one-time benchmark. Local winner is decided empirically on a **frozen holdout** after dev tuning (Section 7.3).
+- **Decision:** Gateway. **Hybrid routing** over one OpenAI-compatible surface (`LiteLLM + Instructor + Pydantic`): Tier 1 `local` workstation/HPC open-weights serving (`SGLang`, `vLLM`, or `llama.cpp` `llama-server` on 2×24 GB RTX 4500 Ada / SM 8.9, FP8/Q8/AWQ; 0 bytes off-host) for batch eval sweeps, holdout runs, and multi-repo OSS runs without RPM bottlenecks; Tier 2 `free_cloud` (`Gemini Flash`) with token-bucket + jittered backoff + prompt caps for GitHub Actions CI (`ci.yml`) and zero-setup laptop dev; Tier 3 `frontier` paid model for a one-time benchmark upper bound. Local winner (`Qwen3.6-35B-A3B` vs `Qwen3.5-27B` vs `Devstral Small 2 24B`, plus `Qwen4-35B-A3B` w/ PLE offload or GGUF if tested) is decided empirically on a **frozen holdout** after dev tuning (Section 7.3).
 - **Trade-offs & Mitigations:** Structured-output behavior differs by provider → one `StructuredCall` abstraction with schema validation and one repair retry; capability probe at startup.
 
 ### ADR-07: Stateless Git-Native Run Artifacts + Local SQLite Eval Ledger vs. External DB
@@ -775,9 +775,14 @@ Rule `st-001` exists **only** to power the call-site trace in the Guided Issue; 
 - `PASS_DRAFT_ONLY` requires the same static/behavioral/L3 guarantees with `eval_hook == UNVERIFIED` ⇒ `PR_DRAFT_OPENED`.
 - Everything else ⇒ `FAIL_CLOSED` (`FAIL_CLOSED_ABORT`).
 
-### 6.6 Model-Agnostic LLM Gateway & Dual-GPU `vLLM` Serving
+### 6.6 Hybrid Model-Agnostic LLM Gateway & Dual-GPU Local Serving
 
 > **Active Role:** Principal AI Engineer + Infra Engineer
+
+**Hybrid Routing Strategy (Why Both Tiers Coexist):**
+`LLMGateway` exposes one unified OpenAI-compatible client so switching between cloud CI and local workstation/HPC serving is pure config (`LLM_TIER` + `LLM_BASE_URL`), zero code changes:
+- **Use `free_cloud` (`Gemini Flash`, `LLM_RPM=5`)** for GitHub Actions CI (`ci.yml`) and zero-setup laptop development where 24/7 cloud reachability and zero GPU setup matter, and 1 PR stays comfortably inside the free RPM bucket.
+- **Use `local` (2×24 GB workstation / HPC lab, `SGLang` / `vLLM` / `llama-server`)** for full `dev` + `holdout` benchmark sweeps, repair-loop stress runs, and batch runs across ≥ 3 multi-file OSS repos where 5 RPM free cloud APIs throttle throughput and `0` bytes off-host guarantees privacy.
 
 **Gateway interface (`llm/gateway.py`):**
 ```python
@@ -787,7 +792,7 @@ class LLMGateway:
 ```
 Config (env or `patchwright.toml`): `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_TIER` (`local|free_cloud|frontier`), `LLM_RPM`, `LLM_TPM`, `MAX_USD_PER_RUN`. Implementation: LiteLLM for transport, Instructor for Pydantic validation with **one** schema-repair retry, then fail.
 
-**Pipeline per call:** (1) **secret scrubber**, (2) **prompt-size cap** (count with `tiktoken`/provider tokenizer; if over cap, re-prune context, never truncate mid-snippet), (3) **token-bucket limiter**, (4) call with timeout (60 s local, 90 s cloud), (5) schema validation, (6) cost/token accounting to `runs/<id>/llm_calls.jsonl` (hashes of prompts, not raw prompts, unless `--keep-snippets`).
+**Pipeline per call:** (1) **secret scrubber**, (2) **prompt-size cap** (count with `tiktoken`/provider tokenizer; if over cap, re-prune context, never truncate mid-snippet), (3) **token-bucket limiter** (bypassed or high-cap on `local`), (4) call with timeout (60 s local, 90 s cloud), (5) schema validation (isolating/stripping any `reasoning` channel on thinking models, or passing `"reasoning_effort": "off"` for deterministic low-latency JSON), (6) cost/token accounting to `runs/<id>/llm_calls.jsonl` (hashes of prompts, not raw prompts, unless `--keep-snippets`).
 
 **Gemini free-tier survival (Tier 2):**
 ```python
@@ -808,25 +813,45 @@ Defaults: `LLM_RPM=5` (safe floor; raise to 15 if the account allows), burst 1, 
 
 **Secret scrubber (pre-filter):** regex set (AWS keys, `sk-...`, `sk_live_/sk_test_`, `ghp_`, JWTs, private key blocks, `.env`-style `KEY=value` with sensitive names) + Shannon-entropy filter (token length ≥ 20, entropy ≥ 4.0 bits/char, base64/hex charset) replaced with `<REDACTED:kind:hash8>`. Slices from `.env*`, `*.pem`, `secrets*` files are never sent.
 
-**Tier 1: vLLM on 2×24 GB (OpenAI-compatible):**
+**Tier 1: Dual-GPU Workstation / HPC Serving (`2×24 GB`, e.g. 2× RTX 4500 Ada = 48 GB raw / ~45–46 GB usable on Windows 11 + WSL2):**
+
+**Serving engine options (all OpenAI-compatible on `/v1`):**
+1. **`SGLang` (Preferred for repeated AST prefixes + JSON):** Uses RadixAttention prefix caching (near-free repeated system prompt + schema prefix) and `xgrammar` constrained JSON decoding. Launch with `--tp-size 2 --mem-fraction-static 0.88`.
+2. **`vLLM` (Standard baseline):** Broadest day-0 checkpoint support and native `--reasoning-parser` + XGrammar `json_schema` decoding.
+3. **`llama.cpp` (`llama-server`, zero-NCCL fallback on WSL2):** Splits layers over PCIe cleanly (`--split-mode layer`) without multi-GPU NCCL headaches and enforces JSON schemas via native GBNF grammar; ideal when running GGUF quants or offloading embeddings to host RAM (128 GB).
+
 ```bash
-# Capacity note: a ~30B model in bf16 (~60 GB) does NOT fit in 48 GB VRAM with KV cache.
-# GPU arch note: use 4-bit AWQ or GPTQ (Marlin) on Ampere 24GB GPUs (RTX 3090/A5000, SM 8.x);
-# FP8 requires Ada/Hopper (RTX 4090/L4, SM 8.9+).
+# WSL2 multi-GPU (TP=2 over PCIe, no NVLink) safeguards:
+# Install NVIDIA driver on Windows host ONLY (never inside WSL2).
+export NCCL_IB_DISABLE=1
+export NCCL_P2P_DISABLE=1               # Prevents WSL2 virtualized PCIe NCCL P2P hangs
+export VLLM_WSL2_ENABLE_PIN_MEMORY=1
+
+# Capacity note: Windows WDDM reserves ~1–2 GB VRAM on GPU 0 (~45–46 GB usable total).
+# GPU arch note: use 4-bit AWQ/GPTQ (Marlin) on Ampere 24 GB (SM 8.x);
+# FP8/AWQ/Q8 work natively on Ada Lovelace 24 GB (RTX 4500 Ada / SM 8.9).
 vllm serve "$LOCAL_MODEL_ID" \
   --served-model-name patchwright-local \
   --tensor-parallel-size 2 \
   --dtype auto \
   --max-model-len 32768 \
-  --gpu-memory-utilization 0.90 \
+  --gpu-memory-utilization 0.88 \
   --max-num-seqs 8 \
   --enable-prefix-caching \
   --host 127.0.0.1 --port 8000
 # Gateway env:
 export LLM_BASE_URL=http://127.0.0.1:8000/v1 LLM_MODEL=patchwright-local LLM_API_KEY=dummy LLM_TIER=local
 ```
-- Candidates (both pluggable, neither hardcoded): `Qwen3-Coder 30B` (30B-A3B MoE class: only ~3B active params ⇒ fast decode, but all expert weights must be resident) and `Devstral Small 2 24B` (dense). Pick a quantized checkpoint of each compatible with your GPU SM architecture; record exact HF IDs, quantization, and vLLM version in `evals/model_manifest.yaml`.
-- **Structured output:** use vLLM's `response_format={"type":"json_schema",...}` (guided decoding) via LiteLLM/Instructor; if the checkpoint's chat template lacks reliable JSON mode, fall back to `guided_json` extra-body. Capability probe at startup; failure ⇒ clear error, not silent degradation.
+- **Model Candidate Matrix (all pluggable via config, compared on `patchwright bench select-local`):**
+  1. **`Qwen3.6-35B-A3B` (MoE: 35B total, 3B active):** Primary MoE candidate (`~38–42 GB` FP8, `~20–24 GB` AWQ/Q4). Strong verified coding & tool accuracy (`73.4%` SWE-bench Verified, `~78%` BFCL-v4) with fast 3B-active repair-loop decode and no PLE weight bloat.
+  2. **`Qwen3.5-27B` (Dense 27B):** High-precision dense candidate (`~28.6 GB` at Q8 / FP8, leaving `~17 GB` free VRAM for KV cache & zero OOM risk under WDDM). Strong patch & schema stability (`72.4%` SWE-bench Verified, `68.5%` BFCL-v4) where accuracy per 300–1,500 token JSON edit outweighs raw MoE decode tok/s.
+  3. **`Devstral Small 2 24B` (Dense 24B, Apache 2.0):** Agentic coding & diff specialist (`~24–26 GB` FP8/Q8, or `~14–16 GB` Q4 fitting on **1 single 24 GB GPU** to bypass TP=2 entirely); `65.8%–68.0%` SWE-bench Verified with minimal thinking-token overhead.
+  4. **Explicit Caveats / Exclusions on 48 GB VRAM:**
+     - **`Qwen4-35B-A3B`:** Despite "35B" in the name, packs ~56.8B total params (~20.5 GB Per-Layer N-gram Embedding table + ~35B MoE + ~2B MTP head ⇒ **`~60.2 GB` FP8 on disk / `~68–72 GB` VRAM**). Cannot run un-offloaded in 48 GB VRAM; requires `--ple-offload-embedding` to host RAM (~40–45 GB VRAM) or 4-bit GGUF (`UD-Q4_K_XL`) in `llama-server`, plus explicit `--reasoning-parser qwen4` or `"reasoning_effort": "off"` to prevent default `high` thinking tokens from slowing JSON edits. Also lacks an official `SWE-bench Verified` / `BFCL` score as of its Dec 2026 release (`61.8%` DeepSWE).
+     - **`Qwen3-Coder-Next` (80B-A3B):** Even 4-bit (`Q4_K_M`) weights sit at `~48.5 GB`, colliding with the ~45–46 GB WSL2 ceiling once KV cache is allocated.
+     - **`Qwen3-Coder-30B-A3B` / `GLM-4.7-Flash` / `Nemotron-3 Nano`:** Superseded on Patchwright's target metrics by `Qwen3.6-35B-A3B` and `Qwen3.5-27B`.
+- Record exact HF IDs, quantization, engine (`sglang`/`vllm`/`llama-server`), and version in `evals/model_manifest.yaml`.
+- **Structured output:** use engine-native `response_format={"type":"json_schema",...}` (XGrammar in `vLLM`/`SGLang`, GBNF grammar in `llama-server`) via LiteLLM/Instructor; if a checkpoint's chat template lacks reliable JSON mode, fall back to `guided_json` extra-body. For reasoning/thinking checkpoints, configure the engine's reasoning parser or disable thinking (`reasoning_effort="off"`) and probe structured JSON output at startup; failure ⇒ clear error, not silent degradation.
 - Air-gapped mode: set `HF_HUB_OFFLINE=1`; weights pre-downloaded; gateway refuses any non-loopback/non-allowlisted `LLM_BASE_URL` when `--airgap` is set.
 
 ### 6.7 Git Delivery, PR Batching, Idempotency & Anti-Fatigue Engine
@@ -993,8 +1018,8 @@ Goal: a 200-file repo must cost the same tokens as a 5-file repo.
 
 **Head-to-head local-model selection procedure (`patchwright bench select-local`):**
 1. Freeze everything but the model: same registry, same prompts, same limits, `LLM_TEMPERATURE=0`, fixed `seed`.
-2. Serve candidate A (`Qwen3-Coder 30B`, quantized build) on the 2×24 GB host with the Section 6.6 command; record exact model ID, quantization, vLLM version, tokens/s.
-3. Run the **20-case Dev suite** × 3 seeds for initial verification, then evaluate survivors once against the **8-case Frozen Holdout** × 3 seeds (`bench/<model>/results.json`). Stop the server, repeat for candidate B (`Devstral Small 2 24B`, quantized build).
+2. Serve each candidate from Section 6.6 (`Qwen3.6-35B-A3B`, `Qwen3.5-27B`, `Devstral Small 2 24B`, and optionally `Qwen4-35B-A3B` with PLE offload/GGUF) on the 2×24 GB host with the Section 6.6 command; record exact model ID, quantization, serving engine (`sglang`/`vllm`/`llama-server`), version, and tokens/s.
+3. Run the **20-case Dev suite** × 3 seeds for initial verification, then evaluate survivors once against the **8-case Frozen Holdout** × 3 seeds (`bench/<model>/results.json`). Stop the server and repeat for each remaining candidate.
 4. **Disqualify** any candidate with Unsafe Auto-PR Escape > 0 (on Dev or Holdout) or schema-failure rate > 5%.
 5. Among survivors, rank lexicographically on the **Holdout** (tie-broken by Dev) by: higher Pass@1 → higher Stale-Mock accuracy → lower p95 latency → fewer repair iterations. A Pass@1 difference of ≤ 1 case is a tie → choose the lower latency.
 6. Write the winner to `patchwright.toml` (`[llm.local] model_id=...`) and the full table to `evals/results/local_selection.md`.
@@ -1002,7 +1027,7 @@ Goal: a 200-file repo must cost the same tokens as a 5-file repo.
 
 **3-Column README Proof Table (auto-generated to `evals/results/proof_table.md`):**
 
-| Metric | Air-Gapped Local (`vLLM`, winner of Qwen3-Coder 30B / Devstral Small 2 24B) | Free Cloud (Gemini Flash) | Frontier Paid Reference |
+| Metric | Air-Gapped Local (`SGLang`/`vLLM`/`llama-server`, Section 6.6 winner) | Free Cloud (Gemini Flash) | Frontier Paid Reference |
 |---|---|---|---|
 | Data leaving the private network | **0 bytes** | scrubbed AST slices | scrubbed AST slices |
 | Pass@1 — Dev (20) / Holdout (8) | _generated_ | _generated_ | _generated_ |
