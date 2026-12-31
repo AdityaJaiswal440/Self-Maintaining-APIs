@@ -149,11 +149,59 @@ PATCH_MAKES_IT_MISSING = {
 }
 
 
+def _sim_late_client_repo(tmp_path: Path, spec_id: str, orig: str) -> tuple[Path, object]:
+    """Simulate the legacy naive KEY -> client rewrite so L3's late-client checks remain covered."""
+    from patchwright.discovery import PythonAdapter
+    from patchwright.patch.diff_utils import unified_diff_git
+    from patchwright.schemas import FilePatch, PatchPlan, PatchRole
+
+    repo = tmp_path / "sim"
+    repo.mkdir()
+    (repo / "app.py").write_text(orig, encoding="utf-8")
+    spec = load_spec(spec_id)
+    disc = PythonAdapter().discover(repo, [spec])
+    if spec_id == OPENAI_V1:
+        patched = (
+            orig.replace(
+                'openai.ChatCompletion.create(model="gpt-4o", messages=q)',
+                'client.chat.completions.create(model="gpt-4o", messages=q)',
+            )
+            .replace('openai.api_key = "k"', 'client = OpenAI(api_key="k")')
+            .replace("openai.api_key = os.getenv('K')", "client = OpenAI(api_key=os.getenv('K'))")
+        )
+    else:
+        patched = orig.replace(
+            "stripe.Customer.create(email=q)",
+            'client.v1.customers.create(params={"email": q})',
+        ).replace("stripe.api_key = 'k'", "client = StripeClient(api_key='k')")
+    if "client = " not in patched:
+        patched = patched.replace("import openai\n", "import openai\nclient = OpenAI()\n")
+    (repo / "app.py").write_text(patched, encoding="utf-8")
+    sim_plan = PatchPlan(
+        plan_id="sim-late-plan",
+        spec_id=spec.spec_id,
+        call_ids=[c.call_id for c in disc.call_sites],
+        call_site_evidence=disc.call_sites,
+        patches=[
+            FilePatch(
+                file="app.py",
+                kind="libcst_transform",
+                rule_id="sim-late",
+                hunks=[unified_diff_git("app.py", orig, patched)],
+                role=PatchRole.CALL_SITE,
+                tier="A_deterministic",
+            )
+        ],
+        token_budget_in=0,
+        token_budget_out=0,
+    )
+    return repo, sim_plan
+
+
 @pytest.mark.parametrize("name", PATCH_MAKES_IT_MISSING)
 def test_client_the_patch_creates_late_fails(name: str, tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
-    repo, plan = migrated_repo(
-        tmp_path, OPENAI_V1, {"app.py": V0_HEAD + PATCH_MAKES_IT_MISSING[name]}
-    )
+    orig = V0_HEAD + PATCH_MAKES_IT_MISSING[name]
+    repo, plan = _sim_late_client_repo(tmp_path, OPENAI_V1, orig)
     assert plan.call_ids
     spec = load_spec(OPENAI_V1)
     result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=openai_py)
@@ -201,7 +249,7 @@ STRIPE_ASK = "def ask(q):\n    return stripe.Customer.create(email=q)\n\n\n"
 )
 def test_stripe(body: str, tmp_path: Path, stripe_py: Path) -> None:  # noqa: F811
     source = f"import stripe\nfrom stripe import StripeClient\n\n{body}"
-    repo, plan = migrated_repo(tmp_path, STRIPE_CLIENT, {"app.py": source})
+    repo, plan = _sim_late_client_repo(tmp_path, STRIPE_CLIENT, source)
     assert plan.call_ids
     spec = load_spec(STRIPE_CLIENT)
     result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=stripe_py)

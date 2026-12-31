@@ -147,7 +147,9 @@ def test_existing_client_with_global_api_key_is_skipped_not_clobbered(tmp_path: 
     assert plan.patches == []
 
 
-def test_l3_blocks_lost_module_settings_when_client_added(tmp_path: Path) -> None:
+def test_engine_carries_module_settings_into_client_and_l3_blocks_if_left_behind(
+    tmp_path: Path,
+) -> None:
     spec = load_specs_from_registry(
         Path("registry/index.json"), spec_ids=["stripe-client-migration"]
     )[0]
@@ -156,24 +158,59 @@ def test_l3_blocks_lost_module_settings_when_client_added(tmp_path: Path) -> Non
     py = venv / "bin" / "python"
     subprocess.run(["uv", "pip", "install", "--python", str(py), "stripe==17.2.0", "-q"], check=True)
 
+    # 1. Fixed Tier-A engine carries stripe.api_version & stripe.max_network_retries into StripeClient
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "customers.py").write_text(
+    src = (
         "import os\nimport stripe\n\n"
         'stripe.api_key = os.environ["STRIPE_SECRET_KEY"]\n'
         'stripe.api_version = "2023-10-16"\n'
         "stripe.max_network_retries = 3\n\n"
         "def create_customer(email: str):\n"
-        "    return stripe.Customer.create(email=email)\n",
-        encoding="utf-8",
+        "    return stripe.Customer.create(email=email)\n"
     )
+    (repo / "customers.py").write_text(src, encoding="utf-8")
     disc = PythonAdapter().discover(repo, [spec])
     plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=disc)
     apply_patch_plan(repo, plan)
-
+    patched = (repo / "customers.py").read_text(encoding="utf-8")
+    assert 'stripe_version="2023-10-16"' in patched
+    assert "max_network_retries=3" in patched
     res = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=py)
-    assert not res.ok
-    assert any("ignored by the new client" in c.detail for c in res.checks if not c.ok)
+    assert res.ok, [c for c in res.checks if not c.ok]
+
+    # 2. L3 still fails closed if a bad patch leaves module settings behind
+    from patchwright.patch.diff_utils import unified_diff_git
+    from patchwright.schemas import FilePatch, PatchRole
+
+    bad_repo = tmp_path / "bad_repo"
+    bad_repo.mkdir()
+    bad_src = (
+        "import os\nfrom stripe import StripeClient\nimport stripe\n\n"
+        'client = StripeClient(api_key=os.environ["STRIPE_SECRET_KEY"])\n'
+        'stripe.api_version = "2023-10-16"\n'
+        "stripe.max_network_retries = 3\n\n"
+        "def create_customer(email: str):\n"
+        '    return client.v1.customers.create(params={"email": email})\n'
+    )
+    (bad_repo / "customers.py").write_text(bad_src, encoding="utf-8")
+    bad_plan = plan.model_copy(
+        update={
+            "patches": [
+                FilePatch(
+                    file="customers.py",
+                    kind="libcst_transform",
+                    rule_id="sim-lost-settings",
+                    hunks=[unified_diff_git("customers.py", src, bad_src)],
+                    role=PatchRole.CALL_SITE,
+                    tier="A_deterministic",
+                )
+            ]
+        }
+    )
+    bad_res = run_l3(spec=spec, plan=bad_plan, patched_repo=bad_repo, target_python=py)
+    assert not bad_res.ok
+    assert any("ignored by the new client" in c.detail for c in bad_res.checks if not c.ok)
 
 
 def test_expanded_openapi_schemas_allow_valid_params_and_reject_removed() -> None:

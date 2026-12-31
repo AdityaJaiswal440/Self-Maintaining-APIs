@@ -30,6 +30,43 @@ def check(tmp_path: Path, python: Path, extra: str) -> tuple[L3Result, str]:
     return result, text
 
 
+def check_with_simulated_bad_rewrite(
+    tmp_path: Path, python: Path, extra: str
+) -> tuple[L3Result, str]:
+    """Build valid Tier-A plan then inject an unguarded dict->attr rewrite to exercise L3 directly."""
+    from patchwright.patch.diff_utils import unified_diff_git
+    from patchwright.schemas import FilePatch, PatchRole
+
+    source = HEAD + extra
+    repo, plan = migrated_repo(tmp_path, OPENAI_V1, {"app.py": source})
+    current = (repo / "app.py").read_text(encoding="utf-8")
+    bad = current
+    for key in ("id", "name", "choices", "usage"):
+        bad = bad.replace(f'["{key}"]', f".{key}").replace(f"['{key}']", f".{key}")
+    if bad == current:
+        return run_l3(spec=load_spec(OPENAI_V1), plan=plan, patched_repo=repo, target_python=python), bad
+    (repo / "app.py").write_text(bad, encoding="utf-8")
+    new_hunk = unified_diff_git("app.py", source, bad)
+    patched_plan = plan.model_copy(
+        update={
+            "patches": [
+                FilePatch(
+                    file="app.py",
+                    kind="libcst_transform",
+                    rule_id="oa-bad-rewrite",
+                    hunks=[new_hunk],
+                    role=PatchRole.CALL_SITE,
+                    tier="A_deterministic",
+                )
+            ]
+        }
+    )
+    result = run_l3(
+        spec=load_spec(OPENAI_V1), plan=patched_plan, patched_repo=repo, target_python=python
+    )
+    return result, bad
+
+
 def rewrites(result: L3Result) -> list[str]:
     return [c.call_id for c in result.checks if c.call_id.startswith("rewrite:")]
 
@@ -50,8 +87,17 @@ def rewrites(result: L3Result) -> list[str]:
     ],
 )
 def test_a_rewrite_on_anything_else_fails(body: str, tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
-    result, text = check(tmp_path, openai_py, body)
-    assert "r.id" in text or ".name" in text  # the engine did rewrite it
+    # Fixed Tier-A engine never emits an unproven dict->attr rewrite on non-responses or nested dicts.
+    fixed_root = tmp_path / "fixed"
+    fixed_root.mkdir()
+    fixed_res, _fixed_text = check(fixed_root, openai_py, body)
+    assert not rewrites(fixed_res), [c for c in fixed_res.checks if not c.ok]
+
+    # L3 guard still fails closed if any rewriter/Tier-B patch wrongly turns r["k"] into r.k.
+    bad_root = tmp_path / "bad"
+    bad_root.mkdir()
+    result, text = check_with_simulated_bad_rewrite(bad_root, openai_py, body)
+    assert "r.id" in text or ".name" in text
     assert not result.ok
     lines = text.splitlines()
     assert rewrites(result)
@@ -154,6 +200,6 @@ STILL_BLOCKED = {
 
 @pytest.mark.parametrize("name", STILL_BLOCKED)
 def test_anything_less_certain_stays_blocked(name: str, tmp_path: Path, openai_py: Path) -> None:  # noqa: F811
-    result, _ = check(tmp_path, openai_py, STILL_BLOCKED[name])
+    result, _ = check_with_simulated_bad_rewrite(tmp_path, openai_py, STILL_BLOCKED[name])
     assert not result.ok
     assert rewrites(result), result.checks

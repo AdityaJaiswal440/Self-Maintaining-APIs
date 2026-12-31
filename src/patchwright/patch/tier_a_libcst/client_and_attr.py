@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass, field
 
 import libcst as cst
 from libcst.codemod import CodemodContext
@@ -20,6 +21,19 @@ _REQUEST_OPTIONS = frozenset({
     "stripe_context",
     "stripe_version",
 })
+
+# Module-level SDK settings that must carry over into OpenAI(...) / StripeClient(...)
+_SDK_SETTING_KWARG_MAP: dict[str, dict[str, str]] = {
+    "stripe": {
+        "api_version": "stripe_version",
+        "max_network_retries": "max_network_retries",
+    },
+    "openai": {
+        "organization": "organization",
+        "api_base": "base_url",
+        "base_url": "base_url",
+    },
+}
 
 
 def _dotted(expr: cst.BaseExpression) -> str | None:
@@ -111,6 +125,157 @@ def _module_uses_name(module: cst.Module, name: str) -> bool:
     return finder.found
 
 
+def _is_safe_hoist_expr(expr: cst.BaseExpression) -> bool:
+    """Return True when `expr` is a literal or os.environ / os.getenv lookup safe after imports."""
+    if isinstance(expr, (cst.SimpleString, cst.ConcatenatedString, cst.Integer, cst.Float)):
+        return True
+    if isinstance(expr, cst.Subscript):
+        val = _dotted(expr.value)
+        if val == "os.environ" and len(expr.slice) == 1:
+            elem = expr.slice[0].slice
+            return isinstance(elem, cst.Index) and isinstance(elem.value, cst.SimpleString)
+    if isinstance(expr, cst.Call):
+        fn = _dotted(expr.func)
+        if fn in {"os.environ.get", "os.getenv"} and all(
+            isinstance(a.value, cst.SimpleString) for a in expr.args
+        ):
+            return True
+    return False
+
+
+def _expr_uses_os(expr: cst.BaseExpression) -> bool:
+    class _OsCheck(cst.CSTVisitor):
+        def __init__(self) -> None:
+            self.uses_os = False
+
+        def visit_Name(self, node: cst.Name) -> None:
+            if node.value == "os":
+                self.uses_os = True
+
+    v = _OsCheck()
+    expr.visit(v)
+    return v.uses_os
+
+
+@dataclass
+class _ModulePrescan:
+    """Pre-scanned top-level and nested SDK auth keys and settings."""
+
+    first_attr_call_idx: int | None = None
+    top_keys: dict[str, tuple[int, cst.BaseExpression]] = field(default_factory=dict)
+    nested_key_vendors: set[str] = field(default_factory=set)
+    # vendor -> list of (stmt_idx, kwarg_name, value_expr, raw_attr)
+    top_settings: dict[str, list[tuple[int, str, cst.BaseExpression, str]]] = field(
+        default_factory=dict
+    )
+    nested_setting_vendors: set[str] = field(default_factory=set)
+    lifted_key_stmts: set[int] = field(default_factory=set)
+    lifted_setting_stmts: set[int] = field(default_factory=set)
+
+
+def _prescan_module(
+    module: cst.Module,
+    *,
+    aliases: dict[str, str],
+    attr_rules: list[CodemodRule],
+    global_rules: list[CodemodRule],
+    line_positions: dict[cst.CSTNode, int],
+    target_lines: set[int] | None,
+) -> _ModulePrescan:
+    info = _ModulePrescan()
+    attr_symbols = {r.match_symbol for r in attr_rules}
+    global_symbols = {r.match_symbol for r in global_rules}
+
+    def _resolve(dotted: str | None) -> str | None:
+        if not dotted:
+            return None
+        parts = dotted.split(".")
+        head = aliases.get(parts[0])
+        return ".".join([head, *parts[1:]]) if head else dotted
+
+    # 1. Inspect direct top-level statements in module.body
+    for idx, stmt in enumerate(module.body):
+        # Record first statement index containing any matching attr call
+        class _CallProbe(cst.CSTVisitor):
+            def __init__(self) -> None:
+                self.found = False
+
+            def visit_Call(self, node: cst.Call) -> bool:
+                ln = line_positions.get(node)
+                if target_lines is not None and ln not in target_lines:
+                    return True
+                res = _resolve(_dotted(node.func))
+                if res in attr_symbols:
+                    self.found = True
+                return True
+
+        cp = _CallProbe()
+        stmt.visit(cp)
+        if cp.found and info.first_attr_call_idx is None:
+            info.first_attr_call_idx = idx
+
+        if not isinstance(stmt, cst.SimpleStatementLine):
+            continue
+        for item in stmt.body:
+            if not isinstance(item, cst.Assign) or len(item.targets) != 1:
+                continue
+            target_resolved = _resolve(_dotted(item.targets[0].target))
+            if not target_resolved:
+                continue
+            if target_resolved in global_symbols and target_resolved.endswith(".api_key"):
+                vendor = target_resolved.split(".", 1)[0]
+                info.top_keys[vendor] = (idx, item.value)
+            elif "." in target_resolved:
+                vendor, attr_name = target_resolved.split(".", 1)
+                kw = _SDK_SETTING_KWARG_MAP.get(vendor, {}).get(attr_name)
+                if kw is not None:
+                    info.top_settings.setdefault(vendor, []).append(
+                        (idx, kw, item.value, target_resolved)
+                    )
+
+    # 2. Inspect nested blocks (functions, if/main, classes, etc.) for global api_key or settings
+    top_assign_nodes: set[cst.Assign] = {
+        item
+        for stmt in module.body
+        if isinstance(stmt, cst.SimpleStatementLine)
+        for item in stmt.body
+        if isinstance(item, cst.Assign)
+    }
+
+    class _NestedScanner(cst.CSTVisitor):
+        def visit_Assign(self, node: cst.Assign) -> bool:
+            if node in top_assign_nodes or len(node.targets) != 1:
+                return True
+            target_resolved = _resolve(_dotted(node.targets[0].target))
+            if not target_resolved or "." not in target_resolved:
+                return True
+            vendor, attr_name = target_resolved.split(".", 1)
+            if vendor in {"openai", "stripe"}:
+                if attr_name in {"api_key", "api_key_path"}:
+                    info.nested_key_vendors.add(vendor)
+                elif attr_name in _SDK_SETTING_KWARG_MAP.get(vendor, {}):
+                    info.nested_setting_vendors.add(vendor)
+            return True
+
+        def visit_AnnAssign(self, node: cst.AnnAssign) -> bool:
+            target_resolved = _resolve(_dotted(node.target))
+            if target_resolved and "." in target_resolved:
+                vendor, attr_name = target_resolved.split(".", 1)
+                if vendor in {"openai", "stripe"} and attr_name in {"api_key", "api_key_path"}:
+                    info.nested_key_vendors.add(vendor)
+            return True
+
+        def visit_Call(self, node: cst.Call) -> bool:
+            if isinstance(node.func, cst.Name) and node.func.value == "setattr" and node.args:
+                target = _resolve(_dotted(node.args[0].value))
+                if target in {"openai", "stripe"}:
+                    info.nested_key_vendors.add(target)
+            return True
+
+    module.visit(_NestedScanner())
+    return info
+
+
 class _ClientAttrRewriter(cst.CSTTransformer):
     """Rewrite legacy static SDK calls and global api_key assignments."""
 
@@ -124,6 +289,10 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         line_positions: dict[cst.CSTNode, int],
         target_lines: set[int] | None,
         module_client_name: str,
+        hoisted_key: tuple[str, cst.BaseExpression] | None = None,
+        top_key_vendors: set[str] = frozenset(),
+        attached_settings: list[tuple[str, cst.BaseExpression]] = (),
+        removed_assign_targets: set[str] = frozenset(),
     ) -> None:
         self.attr_rules = attr_rules
         self.global_rules = global_rules
@@ -132,13 +301,17 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         self.line_positions = line_positions
         self.target_lines = target_lines
         self.module_client_name = module_client_name
+        self.hoisted_key = hoisted_key
+        self.top_key_vendors = set(top_key_vendors)
+        self.attached_settings = list(attached_settings)
+        self.removed_assign_targets = set(removed_assign_targets)
         self.class_client_stack: list[str | None] = []
         self.changed = False
         self.inserted_client_from_global = False
         self.needs_openai_client_import = False
         self.needs_stripe_client_import = False
         self.needs_module_client_decl = False
-        self.module_client_vendor: str = "openai"
+        self.module_client_vendor: str = hoisted_key[0] if hoisted_key else "openai"
 
     def _find_class_client(self, class_node: cst.ClassDef) -> str | None:
         for stmt in ast_walk_class(class_node):
@@ -168,6 +341,30 @@ class _ClientAttrRewriter(cst.CSTTransformer):
                 return cls_client
         return self.module_client_name
 
+    def _resolve_alias_chain(self, dotted: str) -> str:
+        parts = dotted.split(".")
+        head = self.aliases.get(parts[0])
+        if head:
+            return ".".join([head, *parts[1:]])
+        return dotted
+
+    def leave_SimpleStatementLine(
+        self,
+        original_node: cst.SimpleStatementLine,
+        updated_node: cst.SimpleStatementLine,
+    ) -> cst.SimpleStatementLine | cst.RemovalSentinel:
+        if (
+            self.removed_assign_targets
+            and len(updated_node.body) == 1
+            and isinstance(updated_node.body[0], cst.Assign)
+            and len(updated_node.body[0].targets) == 1
+        ):
+            target_dotted = _dotted(updated_node.body[0].targets[0].target)
+            if target_dotted and self._resolve_alias_chain(target_dotted) in self.removed_assign_targets:
+                self.changed = True
+                return cst.RemoveFromParent()
+        return updated_node
+
     def leave_Assign(self, original_node: cst.Assign, updated_node: cst.Assign) -> cst.Assign:
         if not self.global_rules or len(updated_node.targets) != 1:
             return updated_node
@@ -175,6 +372,9 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         if not target_dotted:
             return updated_node
         resolved_target = self._resolve_alias_chain(target_dotted)
+        # If this key assignment is lifted into the top declaration, remove it in leave_SimpleStatementLine
+        if resolved_target in self.removed_assign_targets:
+            return updated_node
         for rule in self.global_rules:
             if resolved_target == rule.match_symbol:
                 is_stripe = rule.match_symbol.startswith("stripe.") or (
@@ -188,37 +388,38 @@ class _ClientAttrRewriter(cst.CSTTransformer):
                     self.module_client_vendor = "stripe"
                 else:
                     self.needs_openai_client_import = True
-                new_call = cst.Call(
-                    func=cst.Name(ctor_name),
-                    args=[
+                args = [
+                    cst.Arg(
+                        keyword=cst.Name("api_key"),
+                        value=updated_node.value,
+                        equal=cst.AssignEqual(
+                            whitespace_before=cst.SimpleWhitespace(""),
+                            whitespace_after=cst.SimpleWhitespace(""),
+                        ),
+                    )
+                ]
+                for kw_name, kw_val in self.attached_settings:
+                    args.append(
                         cst.Arg(
-                            keyword=cst.Name("api_key"),
-                            value=updated_node.value,
+                            keyword=cst.Name(kw_name),
+                            value=kw_val,
                             equal=cst.AssignEqual(
                                 whitespace_before=cst.SimpleWhitespace(""),
                                 whitespace_after=cst.SimpleWhitespace(""),
                             ),
                         )
-                    ],
-                )
+                    )
+                new_call = cst.Call(func=cst.Name(ctor_name), args=tuple(args))
                 return updated_node.with_changes(
                     targets=[cst.AssignTarget(target=cst.Name(self.module_client_name))],
                     value=new_call,
                 )
         return updated_node
 
-    def _resolve_alias_chain(self, dotted: str) -> str:
-        parts = dotted.split(".")
-        head = self.aliases.get(parts[0])
-        if head:
-            return ".".join([head, *parts[1:]])
-        return dotted
-
     def leave_Call(self, original_node: cst.Call, updated_node: cst.Call) -> cst.Call:
         call_line = self.line_positions.get(original_node)
         if self.target_lines is not None and call_line not in self.target_lines:
             return updated_node
-        # Skip *args / **kwargs calls (Tier-B responsibility)
         if any(arg.star in {"*", "**"} for arg in updated_node.args):
             return updated_node
 
@@ -238,7 +439,11 @@ class _ClientAttrRewriter(cst.CSTTransformer):
                 is_stripe = rule.match_symbol.startswith("stripe.")
                 if new_target.startswith("client."):
                     new_target = f"{client_expr}.{new_target[len('client.'):]}"
-                    if client_expr == self.module_client_name and not self.inserted_client_from_global:
+                    if (
+                        client_expr == self.module_client_name
+                        and not self.inserted_client_from_global
+                        and ("stripe" if is_stripe else "openai") not in self.top_key_vendors
+                    ):
                         self.needs_module_client_decl = True
                         if is_stripe:
                             self.needs_stripe_client_import = True
@@ -360,18 +565,153 @@ def _normalize_import_block(module: cst.Module) -> cst.Module:
 
 
 def _insert_client_after_imports(
-    module: cst.Module, client_name: str, ctor_expr: str = "OpenAI()"
+    module: cst.Module, client_name: str, call_node: cst.Call
 ) -> cst.Module:
     body = list(module.body)
     last_import_idx = -1
     for idx, stmt in enumerate(body):
         if _is_import_stmt(stmt):
             last_import_idx = idx
-    decl = cst.parse_statement(f"{client_name} = {ctor_expr}\n")
-    decl = decl.with_changes(leading_lines=[cst.EmptyLine()])
+    assign = cst.Assign(
+        targets=[cst.AssignTarget(target=cst.Name(client_name))],
+        value=call_node,
+    )
+    decl = cst.SimpleStatementLine(body=[assign], leading_lines=[cst.EmptyLine()])
     insert_at = last_import_idx + 1
     body.insert(insert_at, decl)
     return module.with_changes(body=tuple(body))
+
+
+def _is_main_if(node: cst.If) -> bool:
+    test = node.test
+    if not isinstance(test, cst.Comparison) or len(test.comparisons) != 1:
+        return False
+    comp = test.comparisons[0]
+    if not isinstance(comp.operator, cst.Equal):
+        return False
+    left = _dotted(test.left) if isinstance(test.left, (cst.Name, cst.Attribute)) else None
+    right = (
+        _dotted(comp.comparator)
+        if isinstance(comp.comparator, (cst.Name, cst.Attribute))
+        else None
+    )
+    l_lit = test.left.evaluated_value if isinstance(test.left, cst.SimpleString) else None
+    r_lit = (
+        comp.comparator.evaluated_value
+        if isinstance(comp.comparator, cst.SimpleString)
+        else None
+    )
+    return (left == "__name__" and r_lit == "__main__") or (
+        right == "__name__" and l_lit == "__main__"
+    )
+
+
+def _has_uncovered_nested_key_call(
+    module: cst.Module,
+    *,
+    aliases: dict[str, str],
+    attr_rules: list[CodemodRule],
+    line_positions: dict[cst.CSTNode, int],
+    target_lines: set[int] | None,
+    nested_vendors: set[str],
+    top_key_vendors: set[str],
+) -> bool:
+    """Return True if a nested `api_key` cannot safely cover every migrated SDK call."""
+    attr_symbols = {r.match_symbol for r in attr_rules}
+
+    def _resolve(dotted: str | None) -> str | None:
+        if not dotted:
+            return None
+        parts = dotted.split(".")
+        head = aliases.get(parts[0])
+        return ".".join([head, *parts[1:]]) if head else dotted
+
+    # Map vendor -> list of (container_scope_nodes_id_set, assign_line, reliable_bool)
+    key_sites: dict[str, list[tuple[frozenset[int], int, bool]]] = {}
+    call_sites: list[tuple[str, frozenset[int], int]] = []
+
+    class _ScopeWalker(cst.CSTVisitor):
+        def __init__(self) -> None:
+            # Track active non-conditional-branch containers (FunctionDef / __main__ If)
+            self.scope_ids: list[int] = []
+            self.conditional_depth = 0
+
+        def visit_FunctionDef(self, node: cst.FunctionDef) -> bool:
+            self.scope_ids.append(id(node))
+            return True
+
+        def leave_FunctionDef(self, original_node: cst.FunctionDef) -> None:
+            self.scope_ids.pop()
+
+        def visit_ClassDef(self, node: cst.ClassDef) -> bool:
+            self.scope_ids.append(id(node))
+            return True
+
+        def leave_ClassDef(self, original_node: cst.ClassDef) -> None:
+            self.scope_ids.pop()
+
+        def visit_If(self, node: cst.If) -> bool:
+            if _is_main_if(node) and self.conditional_depth == 0:
+                self.scope_ids.append(id(node))
+            else:
+                self.conditional_depth += 1
+            return True
+
+        def leave_If(self, original_node: cst.If) -> None:
+            if _is_main_if(original_node) and self.conditional_depth == 0:
+                self.scope_ids.pop()
+            else:
+                self.conditional_depth -= 1
+
+        def visit_Assign(self, node: cst.Assign) -> bool:
+            if len(node.targets) != 1:
+                return True
+            target_res = _resolve(_dotted(node.targets[0].target))
+            if not target_res or "." not in target_res:
+                return True
+            vendor, attr = target_res.split(".", 1)
+            if vendor in nested_vendors and attr in {"api_key", "api_key_path"}:
+                ln = line_positions.get(node, 0)
+                reliable = self.conditional_depth == 0 and bool(self.scope_ids)
+                key_sites.setdefault(vendor, []).append(
+                    (frozenset(self.scope_ids), ln, reliable)
+                )
+            return True
+
+        def visit_Call(self, node: cst.Call) -> bool:
+            if isinstance(node.func, cst.Name) and node.func.value == "setattr" and node.args:
+                t = _resolve(_dotted(node.args[0].value))
+                if t in nested_vendors:
+                    ln = line_positions.get(node, 0)
+                    key_sites.setdefault(t, []).append((frozenset(), ln, False))
+                return True
+            ln = line_positions.get(node)
+            if target_lines is not None and ln not in target_lines:
+                return True
+            res = _resolve(_dotted(node.func))
+            if res in attr_symbols:
+                vendor = res.split(".", 1)[0]
+                call_sites.append((vendor, frozenset(self.scope_ids), ln or 0))
+            return True
+
+    module.visit(_ScopeWalker())
+
+    for vendor, c_scopes, c_line in call_sites:
+        if vendor not in nested_vendors:
+            continue
+        sites = key_sites.get(vendor, [])
+        if any(not rel for _, _, rel in sites):
+            return True
+        if vendor in top_key_vendors:
+            # Main/function overrides module key
+            return True
+        covered = any(
+            k_scopes and k_scopes.issubset(c_scopes) and k_line < c_line
+            for k_scopes, k_line, _ in sites
+        )
+        if not covered:
+            return True
+    return False
 
 
 def apply_client_and_attr_rules(
@@ -382,12 +722,88 @@ def apply_client_and_attr_rules(
     line_positions: dict[cst.CSTNode, int],
     target_lines: set[int] | None,
 ) -> tuple[cst.Module, bool]:
-    """Apply RENAME_ATTR_PATH and GLOBAL_TO_CLIENT transforms losslessly."""
+    """Apply RENAME_ATTR_PATH and GLOBAL_TO_CLIENT losslessly with auth & settings pre-scan."""
     aliases, client_ctors = _extract_module_aliases(module)
     existing_client = _find_existing_module_client(module, aliases)
     if existing_client and global_rules:
         return module, False
     client_name = existing_client or "client"
+
+    prescan = _prescan_module(
+        module,
+        aliases=aliases,
+        attr_rules=attr_rules,
+        global_rules=global_rules,
+        line_positions=line_positions,
+        target_lines=target_lines,
+    )
+
+    # Guard: if api_key is only mutated in a nested block (e.g. setup(), if __name__ == '__main__')
+    # check whether ALL matching SDK calls live inside that same block after the assignment.
+    if prescan.nested_key_vendors:
+        uncovered_nested_call = _has_uncovered_nested_key_call(
+            module,
+            aliases=aliases,
+            attr_rules=attr_rules,
+            line_positions=line_positions,
+            target_lines=target_lines,
+            nested_vendors=prescan.nested_key_vendors,
+            top_key_vendors=set(prescan.top_keys.keys()),
+        )
+        if existing_client is None and uncovered_nested_call:
+            return module, False
+
+    hoisted_key: tuple[str, cst.BaseExpression] | None = None
+    removed_assign_targets: set[str] = set()
+    attached_settings: list[tuple[str, cst.BaseExpression]] = []
+    target_vendors = {r.match_symbol.split(".", 1)[0] for r in [*attr_rules, *global_rules]}
+    top_key_vendors = set(prescan.top_keys.keys())
+
+    for vendor in sorted(target_vendors):
+        if vendor in prescan.top_keys:
+            key_idx, key_expr = prescan.top_keys[vendor]
+            # Check if a top-level statement before `key_idx` executes an attr call directly (not inside `def`)
+            direct_call_before_key = False
+            for idx in range(key_idx):
+                stmt = module.body[idx]
+                if isinstance(stmt, (cst.FunctionDef, cst.ClassDef)):
+                    continue
+                class _DirectProbe(cst.CSTVisitor):
+                    def __init__(self, target_vendor: str = vendor) -> None:
+                        self.hit = False
+                        self.target_prefix = f"{target_vendor}."
+
+                    def visit_Call(self, node: cst.Call) -> bool:
+                        ln = line_positions.get(node)
+                        if target_lines is not None and ln not in target_lines:
+                            return True
+                        d = _dotted(node.func)
+                        if d:
+                            parts = d.split(".")
+                            head = aliases.get(parts[0])
+                            res = ".".join([head, *parts[1:]]) if head else d
+                            if res in {r.match_symbol for r in attr_rules} and res.startswith(
+                                self.target_prefix
+                            ):
+                                self.hit = True
+                        return True
+
+                dp = _DirectProbe()
+                stmt.visit(dp)
+                if dp.hit:
+                    direct_call_before_key = True
+                    break
+
+            if direct_call_before_key:
+                if not _is_safe_hoist_expr(key_expr):
+                    return module, False
+                hoisted_key = (vendor, key_expr)
+                removed_assign_targets.add(f"{vendor}.api_key")
+
+        for _s_idx, kw_name, val_expr, raw_attr in prescan.top_settings.get(vendor, []):
+            if _is_safe_hoist_expr(val_expr) and attr_rules:
+                attached_settings.append((kw_name, val_expr))
+                removed_assign_targets.add(raw_attr)
 
     rewriter = _ClientAttrRewriter(
         attr_rules=attr_rules,
@@ -397,18 +813,67 @@ def apply_client_and_attr_rules(
         line_positions=line_positions,
         target_lines=target_lines,
         module_client_name=client_name,
+        hoisted_key=hoisted_key,
+        top_key_vendors=top_key_vendors,
+        attached_settings=attached_settings if (attr_rules and (global_rules or hoisted_key or existing_client is None)) else (),
+        removed_assign_targets=removed_assign_targets if (global_rules or hoisted_key) else frozenset(),
     )
     updated = module.visit(rewriter)
     if not rewriter.changed:
         return module, False
 
-    if rewriter.needs_module_client_decl and existing_client is None:
-        ctor_expr = (
-            'StripeClient(api_key=os.environ.get("STRIPE_API_KEY", ""))'
-            if rewriter.module_client_vendor == "stripe"
-            else "OpenAI()"
-        )
-        updated = _insert_client_after_imports(updated, client_name, ctor_expr=ctor_expr)
+    if (rewriter.needs_module_client_decl or hoisted_key is not None) and existing_client is None and not rewriter.inserted_client_from_global:
+        vendor = hoisted_key[0] if hoisted_key else rewriter.module_client_vendor
+        ctor_name = "StripeClient" if vendor == "stripe" else "OpenAI"
+        args: list[cst.Arg] = []
+        needs_os_fallback = False
+        if hoisted_key is not None:
+            args.append(
+                cst.Arg(
+                    keyword=cst.Name("api_key"),
+                    value=hoisted_key[1],
+                    equal=cst.AssignEqual(
+                        whitespace_before=cst.SimpleWhitespace(""),
+                        whitespace_after=cst.SimpleWhitespace(""),
+                    ),
+                )
+            )
+            needs_os_fallback = _expr_uses_os(hoisted_key[1])
+        elif vendor == "stripe":
+            needs_os_fallback = True
+            args.append(
+                cst.Arg(
+                    keyword=cst.Name("api_key"),
+                    value=cst.parse_expression('os.environ.get("STRIPE_API_KEY", "")'),
+                    equal=cst.AssignEqual(
+                        whitespace_before=cst.SimpleWhitespace(""),
+                        whitespace_after=cst.SimpleWhitespace(""),
+                    ),
+                )
+            )
+        for kw_name, kw_val in attached_settings:
+            args.append(
+                cst.Arg(
+                    keyword=cst.Name(kw_name),
+                    value=kw_val,
+                    equal=cst.AssignEqual(
+                        whitespace_before=cst.SimpleWhitespace(""),
+                        whitespace_after=cst.SimpleWhitespace(""),
+                    ),
+                )
+            )
+            needs_os_fallback = needs_os_fallback or _expr_uses_os(kw_val)
+
+        if vendor == "stripe":
+            rewriter.needs_stripe_client_import = True
+        else:
+            rewriter.needs_openai_client_import = True
+        call_node = cst.Call(func=cst.Name(ctor_name), args=tuple(args))
+        updated = _insert_client_after_imports(updated, client_name, call_node=call_node)
+        if needs_os_fallback and "os" not in aliases:
+            os_ctx = CodemodContext()
+            AddImportsVisitor.add_needed_import(os_ctx, "os")
+            updated = AddImportsVisitor(os_ctx).transform_module(updated)
 
     if rewriter.needs_openai_client_import:
         ctx = CodemodContext()
@@ -417,8 +882,6 @@ def apply_client_and_attr_rules(
 
     if rewriter.needs_stripe_client_import:
         ctx = CodemodContext()
-        if rewriter.needs_module_client_decl and existing_client is None:
-            AddImportsVisitor.add_needed_import(ctx, "os")
         AddImportsVisitor.add_needed_import(ctx, "stripe", "StripeClient")
         updated = AddImportsVisitor(ctx).transform_module(updated)
 
@@ -431,11 +894,16 @@ def apply_client_and_attr_rules(
                 rm_ctx, canonical, None, None if local_name == canonical else local_name
             )
             removed_any = True
-        elif canonical.startswith(("openai.", "stripe.")) and canonical not in {
-            "openai.OpenAI",
-            "openai.AsyncOpenAI",
-            "stripe.StripeClient",
-        } and not _module_uses_name(updated, local_name):
+        elif (
+            canonical.startswith(("openai.", "stripe."))
+            and canonical
+            not in {
+                "openai.OpenAI",
+                "openai.AsyncOpenAI",
+                "stripe.StripeClient",
+            }
+            and not _module_uses_name(updated, local_name)
+        ):
             pkg, obj_name = canonical.split(".", 1)
             RemoveImportsVisitor.remove_unused_import(
                 rm_ctx,

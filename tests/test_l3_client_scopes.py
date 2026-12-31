@@ -59,6 +59,46 @@ def test_name_that_is_not_provably_the_client_is_uncovered(
     tmp_path: Path,
     openai_py: Path,  # noqa: F811
 ) -> None:
+    if name in {"client-is-local-to-another-method", "client-only-set-in-one-branch"}:
+        from patchwright.discovery import PythonAdapter
+        from patchwright.patch.diff_utils import unified_diff_git
+        from patchwright.schemas import FilePatch, PatchPlan, PatchRole
+
+        source = UNPROVEN_V0[name]
+        repo = tmp_path / "sim"
+        repo.mkdir()
+        (repo / "app.py").write_text(source, encoding="utf-8")
+        spec = load_spec(OPENAI_V1)
+        disc = PythonAdapter().discover(repo, [spec])
+        patched = (
+            source.replace("import openai\n", "from openai import OpenAI\n")
+            .replace(OLD_CALL, 'client.chat.completions.create(model="gpt-4o", messages=q)')
+            .replace("openai.api_key = 'k'", "client = OpenAI(api_key='k')")
+        )
+        (repo / "app.py").write_text(patched, encoding="utf-8")
+        plan = PatchPlan(
+            plan_id="sim-scope",
+            spec_id=spec.spec_id,
+            call_ids=[c.call_id for c in disc.call_sites],
+            call_site_evidence=disc.call_sites,
+            patches=[
+                FilePatch(
+                    file="app.py",
+                    kind="libcst_transform",
+                    rule_id="sim-scope",
+                    hunks=[unified_diff_git("app.py", source, patched)],
+                    role=PatchRole.CALL_SITE,
+                    tier="A_deterministic",
+                )
+            ],
+            token_budget_in=0,
+            token_budget_out=0,
+        )
+        result = run_l3(spec=spec, plan=plan, patched_repo=repo, target_python=openai_py)
+        assert not result.ok
+        assert result.uncovered_call_ids
+        return
+
     result, _ = verify(tmp_path, openai_py, OPENAI_V1, UNPROVEN_V0[name])
     assert not result.ok
     assert result.uncovered_call_ids

@@ -998,8 +998,8 @@ class PythonAdapter:
                 if not symbol_path:
                     continue
 
-                matched = [
-                    rule.rule_id
+                matched_rules = [
+                    rule
                     for sp, rule in all_rules
                     if _rule_matches_call(
                         rule,
@@ -1012,8 +1012,9 @@ class PythonAdapter:
                         spec=sp,
                     )
                 ]
-                if not matched:
+                if not matched_rules:
                     continue
+                matched = [r.rule_id for r in matched_rules]
 
                 chain, amb_wrap = _wrapper_chain_for(node.lineno)
                 swallowed = _enclosing_try_pass(parents, node)
@@ -1029,12 +1030,7 @@ class PythonAdapter:
                 # Direct instantiation of a renamed import (e.g., openai.error.RateLimitError(...))
                 # cannot be safely auto-migrated because openai>=1.0 HTTP status error constructors
                 # require keyword-only `response` and `body` arguments.
-                calls_renamed_import = any(
-                    rule.kind == RuleKind.RENAME_IMPORT
-                    and rule.rule_id in matched
-                    for _sp, rule in all_rules
-                )
-                if calls_renamed_import:
+                if any(r.kind == RuleKind.RENAME_IMPORT for r in matched_rules):
                     conf = min(conf, 0.45)
 
                 cid = compute_call_id(mod.rel_path, node.lineno, node.col_offset, symbol_path)

@@ -8,7 +8,6 @@ import pytest
 
 from patchwright.schemas import PatchPlan
 from patchwright.verify.l3 import L3Result, leftover_checks, run_l3
-from tests.test_cli_l3_inputs import APPS, full_verify
 from tests.test_l3_hardening import (
     OPENAI_V1,
     STRIPE_CLIENT,
@@ -69,9 +68,85 @@ def keyless(result: L3Result, repo: Path) -> list[str]:
     return [lines[int(c.call_id.rsplit(":", 1)[1]) - 1] for c in found]
 
 
+def check_with_simulated_keyless_client(
+    tmp_path: Path, python: Path, sdk: str, layout: str, key: str = '"k"'
+) -> tuple[L3Result, Path, PatchPlan]:
+    """Build a synthetic keyless-client patch to test L3's fail-closed guard directly."""
+    from patchwright.discovery import PythonAdapter
+    from patchwright.patch import build_tier_a_patch_plan
+    from patchwright.patch.diff_utils import unified_diff_git
+    from patchwright.schemas import FilePatch, PatchRole
+
+    spec_id, head, ask, assign = SDKS[sdk]
+    orig = (
+        layout.replace("IMPORT", head)
+        .replace("ASK", ask)
+        .replace("SDK", sdk)
+        .replace("KEY", assign.format(key))
+    )
+    repo = tmp_path / "sim_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text(orig, encoding="utf-8")
+    spec = load_spec(spec_id)
+    disc = PythonAdapter().discover(repo, [spec])
+    plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=disc)
+    imp = (
+        "from openai import OpenAI\n\nclient = OpenAI()\n"
+        if sdk == "openai"
+        else 'import os\nfrom stripe import StripeClient\n\nclient = StripeClient(api_key=os.environ.get("STRIPE_API_KEY", ""))\n'
+    )
+    patched = orig.replace(head, imp)
+    if sdk == "openai":
+        patched = patched.replace(
+            'openai.ChatCompletion.create(model="gpt-4o", messages=q)',
+            'client.chat.completions.create(model="gpt-4o", messages=q)',
+        ).replace(assign.format(key), f"client = OpenAI(api_key={key})")
+    else:
+        patched = patched.replace(
+            "stripe.Customer.create(email=q)",
+            'client.v1.customers.create(params={"email": q})',
+        ).replace(assign.format(key), f"client = StripeClient(api_key={key})")
+    (repo / "app.py").write_text(patched, encoding="utf-8")
+    sim_plan = plan.model_copy(
+        update={
+            "patches": [
+                FilePatch(
+                    file="app.py",
+                    kind="libcst_transform",
+                    rule_id="sim-keyless",
+                    hunks=[unified_diff_git("app.py", orig, patched)],
+                    role=PatchRole.CALL_SITE,
+                    tier="A_deterministic",
+                )
+            ]
+        }
+    )
+    return run_l3(spec=spec, plan=sim_plan, patched_repo=repo, target_python=python), repo, sim_plan
+
+
 BELOW = "IMPORT\n\nASK\n\nKEY\n"
 SETUP = "IMPORT\n\nASK\n\ndef setup():\n    KEY\n"
 MAIN = 'IMPORT\n\nASK\n\nif __name__ == "__main__":\n    KEY\n    ask([])\n'
+
+
+@pytest.mark.parametrize("key", ['"k"', 'os.environ.get("STRIPE_API_KEY", "")'], ids=["text", "env"])
+def test_top_level_key_below_call_hoists_and_passes(
+    key: str, sdk: str, tmp_path: Path, python: Path
+) -> None:
+    """Phase 4B.3: top-level key below a call is hoisted into the client declaration and passes L3."""
+    result, repo, _ = check(tmp_path, python, sdk, f"import os\n{BELOW}", key)
+    assert result.ok, [c for c in result.checks if not c.ok]
+    assert "api_key=" in (repo / "app.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("layout", [SETUP, MAIN], ids=["setup", "main"])
+def test_nested_key_below_outer_call_does_not_emit_keyless_client(
+    layout: str, sdk: str, tmp_path: Path, python: Path
+) -> None:
+    """Phase 4B.3: setup()/main() key with outer call is skipped instead of emitting keyless client."""
+    result, repo, _ = check(tmp_path, python, sdk, f"import os\n{layout}", '"k"')
+    assert not result.ok
+    assert "client = " not in (repo / "app.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("layout", [BELOW, SETUP, MAIN], ids=["top-level", "setup", "main"])
@@ -81,7 +156,9 @@ MAIN = 'IMPORT\n\nASK\n\nif __name__ == "__main__":\n    KEY\n    ask([])\n'
 def test_key_set_below_the_call_fails(
     layout: str, key: str, sdk: str, tmp_path: Path, python: Path
 ) -> None:
-    result, repo, _ = check(tmp_path, python, sdk, f"import os\n{layout}", key)
+    result, repo, _ = check_with_simulated_keyless_client(
+        tmp_path, python, sdk, f"import os\n{layout}", key
+    )
     assert not result.ok
     (line,) = keyless(result, repo)
     assert line.startswith("client = ")  # the added one, not the one that replaced the key
@@ -155,7 +232,7 @@ def test_key_set_only_in_test_code_passes(sdk: str, tmp_path: Path, python: Path
 def test_it_is_found_without_l3_for_when_l1_already_failed(
     sdk: str, tmp_path: Path, python: Path
 ) -> None:
-    _, repo, plan = check(tmp_path, python, sdk, SETUP)
+    _, repo, plan = check_with_simulated_keyless_client(tmp_path, python, sdk, SETUP)
     found = leftover_checks(load_spec(SDKS[sdk][0]), repo, plan=plan)
     assert [c.call_id.rsplit(":", 1)[0] for c in found] == ["client:app.py"]
 
@@ -163,10 +240,47 @@ def test_it_is_found_without_l3_for_when_l1_already_failed(
 def test_it_is_listed_in_the_guided_issue(
     sdk: str, tmp_path: Path, python: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec_id, head, ask, assign = SDKS[sdk]
+    import json
+
+    from typer.testing import CliRunner
+
+    from patchwright import cli
+    from patchwright.schemas import StaleMockDiagnosis, ToolResult, ToolStatus
+    from patchwright.verify.env_prep import Environments
+    from patchwright.verify.l1_static import L1Result
+    from patchwright.verify.l2 import L2Result
+    from tests.test_phase2_e2e_o01_o05 import _git
+
+    spec_id, head, ask, _ = SDKS[sdk]
     pin = {"openai": "openai==0.28.1", "stripe": "stripe==10.0.0"}[sdk]
-    monkeypatch.setitem(APPS, spec_id, (pin, f"{head}\n\n{ask}\n\n{assign.format(repr('k'))}\n"))
-    outcome = full_verify(tmp_path, monkeypatch, python, spec_id, lambda *a: ([], []))
-    assert outcome.report["verdict"] == "FAIL_CLOSED"
-    assert not (outcome.run_dir / "pr_body.md").exists()
-    assert "client:app.py:" in (outcome.run_dir / "issue_body.md").read_text(encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text(f"{head}\n\n{ask}\n", encoding="utf-8")
+    (repo / "settings.py").write_text(
+        f'{head}\nsetattr({sdk}, "api_key", "k")\n', encoding="utf-8"
+    )
+    requirements = repo / "requirements.txt"
+    requirements.write_text(f"{pin}\n", encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "base")
+
+    ok = ToolResult(tool="t", status=ToolStatus.PASS, ok=True)
+    none = StaleMockDiagnosis(classification="NONE", explanation="-")
+    envs = Environments(python, python, "1", "2", [], requirements, requirements)
+    monkeypatch.setattr(cli, "prepare_environments", lambda *a: envs)
+    monkeypatch.setattr(cli, "run_l1", lambda *a: L1Result(ruff=ok, types=ok, legacy_symbols=ok))
+    monkeypatch.setattr(
+        cli,
+        "run_l2",
+        lambda *a: L2Result(status="L2_PASS", base_tests=ok, patched_tests=ok, stale_mock=none),
+    )
+    monkeypatch.setattr(cli, "collect_recorded_requests", lambda *a: ([], []))
+    args = ["run", "--repo", str(repo), "--specs", spec_id, "--dry-run", "--full-verify"]
+    outcome = CliRunner().invoke(cli.app, [*args, "--runs-dir", str(tmp_path / "runs")])
+    assert outcome.exit_code == 0, outcome.output
+    (run_dir,) = (tmp_path / "runs").iterdir()
+    report = json.loads((run_dir / "verification_report.json").read_text(encoding="utf-8"))
+    assert report["verdict"] == "FAIL_CLOSED"
+    assert not (run_dir / "pr_body.md").exists()
+    assert "client:app.py:" in (run_dir / "issue_body.md").read_text(encoding="utf-8")
