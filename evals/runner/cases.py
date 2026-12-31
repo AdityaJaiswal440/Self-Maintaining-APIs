@@ -117,6 +117,14 @@ def run_patchwright(
     command += ["--specs", (case_dir / "spec_id").read_text(encoding="utf-8").strip()]
     command += ["--registry", str(root / "registry" / "index.json")]
     command += ["--runs-dir", str(work / "runs"), "--full-verify", "--dry-run"]
+    repo_req = case_dir / "repo" / "requirements.txt"
+    oracle_req = case_dir / "oracle" / "requirements.txt"
+    if (
+        (case_dir / "oracle").is_dir()
+        and repo_req.is_file()
+        and (not oracle_req.is_file() or oracle_req.read_text(encoding="utf-8") == repo_req.read_text(encoding="utf-8"))
+    ):
+        command += ["--no-bump-deps"]
     options = {"cwd": root, "env": env, "capture_output": True, "text": True}
     start = time.monotonic()
     try:

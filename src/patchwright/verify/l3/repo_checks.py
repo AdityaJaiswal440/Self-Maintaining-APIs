@@ -74,7 +74,13 @@ def _keyless_client_checks(
     """Failed checks for clients the patch adds without the key that the original code sets."""
     originals = dict(files)
     added: list[tuple[str, int, str, str]] = []
-    for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
+    for rel in sorted(
+        {
+            p.file
+            for p in plan.patches
+            if p.role != PatchRole.TEST_MOCK and p.file.endswith((".py", ".pyi"))
+        }
+    ):
         versions = _before_and_after(plan, repo, rel)
         if isinstance(versions, str):
             continue  # every planned call in this file is reported as not located
@@ -102,7 +108,13 @@ def _keyless_client_checks(
 def _missing_client_checks(plan: PatchPlan, repo: Path) -> list[ContractCheck]:
     """Failed checks for functions missing a late client or module settings ignored by a new client."""
     checks: list[ContractCheck] = []
-    for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
+    for rel in sorted(
+        {
+            p.file
+            for p in plan.patches
+            if p.role != PatchRole.TEST_MOCK and p.file.endswith((".py", ".pyi"))
+        }
+    ):
         versions = _before_and_after(plan, repo, rel)
         if isinstance(versions, str):
             continue  # every planned call in this file is reported as not located
@@ -147,7 +159,13 @@ def _rewrite_checks(
     if not any(r.kind == RuleKind.RESPONSE_ATTR_ACCESS for r in spec.deterministic_codemod_rule):
         return []
     checks: list[ContractCheck] = []
-    for rel in sorted({p.file for p in plan.patches if p.role != PatchRole.TEST_MOCK}):
+    for rel in sorted(
+        {
+            p.file
+            for p in plan.patches
+            if p.role != PatchRole.TEST_MOCK and p.file.endswith((".py", ".pyi"))
+        }
+    ):
         versions = _before_and_after(plan, repo, rel)
         if isinstance(versions, str):
             detail = f"Cannot check which response accesses were rewritten in {rel}: {versions}"

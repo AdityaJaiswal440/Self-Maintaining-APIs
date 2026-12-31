@@ -57,6 +57,7 @@ def render_pr_body(
     return tpl.render(
         spec=spec,
         is_draft=is_draft,
+        deps_bumped=any(p.rule_id == "bump-sdk-pin" for p in plan.patches),
         n_files=len({p.file for p in plan.patches}),
         n_calls=len(plan.call_ids),
         detected_version=detected_version,

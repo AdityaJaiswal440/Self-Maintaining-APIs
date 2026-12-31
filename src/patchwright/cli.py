@@ -27,6 +27,8 @@ from patchwright.patch import (
     build_llm_tie_breaker,
     build_tier_a_patch_plan,
     synthesize_tier_b_patches,
+    update_dependency_manifests,
+    verify_dependency_manifests,
 )
 from patchwright.registry.compiler import build_registry, draft_rule
 from patchwright.registry.loader import load_specs_from_registry
@@ -43,6 +45,7 @@ from patchwright.schemas import (
 )
 from patchwright.scoping.evaluator import (
     ApplicabilityStatus,
+    ScopingDecision,
     build_repo_snapshot,
     evaluate_applicability,
 )
@@ -138,6 +141,13 @@ def run(
             help="Run full L1 + L2 Docker sandbox + L3 contract verification inside dual venvs.",
         ),
     ] = False,
+    bump_deps: Annotated[
+        bool,
+        typer.Option(
+            "--bump-deps/--no-bump-deps",
+            help="Update outdated SDK version pins in requirements*.txt and pyproject.toml.",
+        ),
+    ] = True,
 ) -> None:
     """Execute the Patchwright migration pipeline."""
     if not dry_run:
@@ -178,14 +188,17 @@ def run(
         elif dec.status != ApplicabilityStatus.SKIP_NOT_APPLICABLE:
             mandatory_specs.append((sp, dec))
 
-    if include_optional and optional_applicable and not mandatory_specs:
-        orch.transition(PipelineState.DIGEST_ISSUE, reason="optional_digest_only")
-        idem = compute_idempotency_key(repo_sha=head_sha, spec=optional_applicable[0])
-        digest_md = render_digest_issue_body(optional_specs=optional_applicable, idem_key=idem)
+    if include_optional and optional_applicable:
+        idem_opt = compute_idempotency_key(repo_sha=head_sha, spec=optional_applicable[0])
+        digest_md = render_digest_issue_body(
+            optional_specs=optional_applicable, idem_key=idem_opt
+        )
         orch.write_artifact("digest_body.md", digest_md)
-        orch.emit_report(status="DIGEST_ISSUE", summary="Rendered optional feature digest")
-        typer.echo(f"Dry-run digest written to {orch.run_dir / 'digest_body.md'}")
-        return
+        if not mandatory_specs:
+            orch.transition(PipelineState.DIGEST_ISSUE, reason="optional_digest_only")
+            orch.emit_report(status="DIGEST_ISSUE", summary="Rendered optional feature digest")
+            typer.echo(f"Dry-run digest written to {orch.run_dir / 'digest_body.md'}")
+            return
 
     if not mandatory_specs:
         orch.transition(PipelineState.VERSION_SCOPED, reason="all_specs_outside_range")
@@ -196,7 +209,83 @@ def run(
 
     orch.transition(PipelineState.VERSION_SCOPED, reason="applicable_specs_found")
     adapter = PythonAdapter()
-    spec, decision = mandatory_specs[0]
+
+    if len(mandatory_specs) == 1:
+        spec, decision = mandatory_specs[0]
+        outcome = _execute_single_spec(
+            orch=orch,
+            repo=repo,
+            head_sha=head_sha,
+            spec=spec,
+            decision=decision,
+            adapter=adapter,
+            full_verify=full_verify,
+            bump_deps=bump_deps,
+        )
+        if outcome["exit_code"] != 0:
+            raise typer.Exit(code=int(outcome["exit_code"]))
+        return
+
+    # Multiple applicable mandatory specs: run each in isolation and summarize cleanly.
+    spec_outcomes: list[dict[str, object]] = []
+    any_nonzero = False
+    for spec, decision in mandatory_specs:
+        sub_orch = RunOrchestrator(runs_root=orch.run_dir / "specs", run_id=spec.spec_id)
+        sub_orch.transition(
+            PipelineState.CHANGESPEC_LOADED,
+            reason="specs_verified",
+            metadata={"spec_ids": [spec.spec_id], "airgap": airgap},
+        )
+        sub_orch.transition(PipelineState.VERSION_SCOPED, reason="applicable_specs_found")
+        outcome = _execute_single_spec(
+            orch=sub_orch,
+            repo=repo,
+            head_sha=head_sha,
+            spec=spec,
+            decision=decision,
+            adapter=adapter,
+            full_verify=full_verify,
+            bump_deps=bump_deps,
+        )
+        spec_outcomes.append(
+            {
+                "spec_id": spec.spec_id,
+                "status": outcome["status"],
+                "exit_code": outcome["exit_code"],
+                "run_dir": str(sub_orch.run_dir),
+            }
+        )
+        if outcome["exit_code"] != 0:
+            any_nonzero = True
+
+    orch.write_artifact("specs_summary.json", spec_outcomes)
+    summary_lines = "\n".join(
+        f"- `{row['spec_id']}`: {row['status']} ({row['run_dir']})" for row in spec_outcomes
+    )
+    orch.emit_report(
+        status="MULTI_SPEC_COMPLETE",
+        summary=f"Executed {len(spec_outcomes)} applicable specs.",
+        details=summary_lines,
+    )
+    typer.echo(
+        f"Multi-spec run complete ({len(spec_outcomes)} specs). Run artifacts: {orch.run_dir}"
+    )
+    if any_nonzero:
+        raise typer.Exit(code=1)
+
+
+def _execute_single_spec(
+    *,
+    orch: RunOrchestrator,
+    repo: Path,
+    head_sha: str,
+    spec: ChangeSpec,
+    decision: ScopingDecision,
+    adapter: PythonAdapter,
+    full_verify: bool,
+    bump_deps: bool,
+) -> dict[str, object]:
+    """Execute discovery, blast-radius gating, patch synthesis, and verification for one spec."""
     discovery = adapter.discover(repo, [spec])
     orch.write_artifact("callsites.json", discovery.model_dump(mode="json"))
 
@@ -212,7 +301,7 @@ def run(
         orch.transition(PipelineState.SKIPPED_NOT_APPLICABLE, reason="0_affected_callsites")
         orch.emit_report(status="SKIPPED_NOT_APPLICABLE", summary="0 affected call sites")
         typer.echo(f"Skipped (0 affected call sites). Run artifacts: {orch.run_dir}")
-        return
+        return {"status": "SKIPPED_NOT_APPLICABLE", "exit_code": 0}
 
     gateway = _optional_llm_gateway(orch.run_dir)
     assessment = classify_blast_radius(
@@ -233,7 +322,7 @@ def run(
         orch.transition(PipelineState.SKIPPED_NOT_APPLICABLE, reason="blast_skip_not_applicable")
         orch.emit_report(status="SKIPPED_NOT_APPLICABLE", summary=assessment.rationale)
         typer.echo(f"Skipped. Run artifacts: {orch.run_dir}")
-        return
+        return {"status": "SKIPPED_NOT_APPLICABLE", "exit_code": 0}
 
     reasons, decided_by = [], "eval_hook"
     if assessment.verdict == BlastClass.GUIDED_ISSUE_ONLY:
@@ -270,7 +359,7 @@ def run(
             summary=f"Auto-PR suppressed ({decided_by}); Guided Issue emitted.",
         )
         typer.echo(f"Guided Issue written to {orch.run_dir / 'issue_body.md'}")
-        return
+        return {"status": "GUIDED_ISSUE", "exit_code": 0}
 
     plan = build_tier_a_patch_plan(repo_root=repo, spec=spec, discovery=discovery)
     plan = apply_proactive_test_sync(repo_root=repo, spec=spec, plan=plan)
@@ -291,7 +380,10 @@ def run(
     if not plan.patches:
         orch.abort_fail_closed("No patches produced (deterministic or Tier-B)")
         typer.echo(f"Aborted (no patches). Run artifacts: {orch.run_dir}")
-        raise typer.Exit(code=1)
+        return {"status": "ABORTED", "exit_code": 1}
+
+    if bump_deps:
+        plan = update_dependency_manifests(repo_root=repo, spec=spec, plan=plan)
 
     orch.transition(
         PipelineState.PATCH_PLAN_BUILT,
@@ -333,7 +425,7 @@ def run(
                     "L1 static check failed",
                     details=f"ruff: {ruff_res.summary}\nlegacy: {legacy_res.summary}",
                 )
-                raise typer.Exit(code=1)
+                return {"status": "ABORTED", "exit_code": 1}
 
             eval_hook = eval_hook_for(spec, repo_root=repo, gateway=gateway)
             is_draft = eval_hook.status == "UNVERIFIED"
@@ -360,7 +452,7 @@ def run(
             typer.echo(f"Dry-run complete ({orch.run_id}): artifacts at {orch.run_dir}")
             if draft_note:
                 typer.echo(draft_note.strip())
-            return
+            return {"status": "DRY_RUN_L1_VERIFIED", "exit_code": 0}
 
         # Full L1 -> L2 -> L3 verification path
         _mig = MigrationResult(base_repo=repo.resolve(), patched_repo=wt, spec=spec, plan=plan)
@@ -368,7 +460,7 @@ def run(
             envs = prepare_environments(_mig.base_repo, orch.run_dir, spec)
         except EnvPrepError as exc:
             orch.abort_fail_closed("Environment prep failed", details=str(exc))
-            raise typer.Exit(code=1) from exc
+            return {"status": "ABORTED", "exit_code": 1}
 
         l1_res = run_l1(
             _mig.base_repo,
@@ -377,6 +469,11 @@ def run(
             spec.deterministic_codemod_rule,
             envs.base_python,
             envs.target_python,
+        )
+        orch.transition(
+            PipelineState.VERIFY_L1,
+            reason="full_l1_complete",
+            metadata={"ok": l1_res.ok},
         )
         repair_attempts = 0
         while not l1_res.ok and gateway is not None and repair_attempts < 3:
@@ -398,7 +495,8 @@ def run(
             except LLMBudgetExhausted:
                 break
             if len(repaired_plan.patches) <= len(plan.patches):
-                continue
+                orch.abort_fail_closed("L1 repair produced no applicable edit")
+                return {"status": "ABORTED", "exit_code": 1}
             new_only = repaired_plan.model_copy(
                 update={"patches": repaired_plan.patches[len(plan.patches) :]}
             )
@@ -406,6 +504,7 @@ def run(
                 commit_patch_plan(wt, new_only)
                 plan = repaired_plan
                 diff_text = worktree_diff(wt, base_sha)
+                orch.transition(PipelineState.PATCH_APPLIED, reason="repair_applied")
                 l1_res = run_l1(
                     _mig.base_repo,
                     wt,
@@ -414,16 +513,15 @@ def run(
                     envs.base_python,
                     envs.target_python,
                 )
+                orch.transition(
+                    PipelineState.VERIFY_L1,
+                    reason="full_l1_complete",
+                    metadata={"ok": l1_res.ok},
+                )
 
-        orch.transition(
-            PipelineState.VERIFY_L1,
-            reason="full_l1_complete",
-            metadata={"ok": l1_res.ok},
-        )
         orch.write_artifact("l1_result.json", l1_res.model_dump(mode="json"))
         if not l1_res.ok:
             orch.abort_fail_closed("L1 static check failed", details=l1_res.failures())
-            # L3 never runs now, so say here where old usage outside the plan is still left.
             if leftovers := leftover_checks(spec, wt, plan=plan):
                 orch.transition(PipelineState.GUIDED_ISSUE, reason="l1_failed_with_old_usage_left")
                 issue_md = render_guided_issue_body(
@@ -438,7 +536,7 @@ def run(
                 )
                 orch.write_artifact("issue_body.md", issue_md)
                 typer.echo(f"L1 failed; Guided Issue written to {orch.run_dir / 'issue_body.md'}")
-            raise typer.Exit(code=1)
+            return {"status": "ABORTED", "exit_code": 1}
 
         orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")
         l2_res = run_l2(_mig.base_repo, wt, envs, spec, plan, orch.run_dir)
@@ -465,7 +563,8 @@ def run(
             except LLMBudgetExhausted:
                 break
             if len(repaired_plan.patches) <= len(plan.patches):
-                continue
+                orch.abort_fail_closed("L2 repair produced no applicable edit")
+                return {"status": "ABORTED", "exit_code": 1}
             new_only = repaired_plan.model_copy(
                 update={"patches": repaired_plan.patches[len(plan.patches) :]}
             )
@@ -473,18 +572,36 @@ def run(
                 commit_patch_plan(wt, new_only)
                 plan = repaired_plan
                 diff_text = worktree_diff(wt, base_sha)
+                orch.transition(PipelineState.PATCH_APPLIED, reason="repair_applied")
+                l1_recheck = run_l1(
+                    _mig.base_repo,
+                    wt,
+                    [p.file for p in plan.patches],
+                    spec.deterministic_codemod_rule,
+                    envs.base_python,
+                    envs.target_python,
+                )
+                orch.transition(
+                    PipelineState.VERIFY_L1,
+                    reason="post_repair_l1",
+                    metadata={"ok": l1_recheck.ok},
+                )
+                if not l1_recheck.ok:
+                    orch.abort_fail_closed("L1 static check failed after L2 LLM repair")
+                    return {"status": "ABORTED", "exit_code": 1}
+                orch.transition(PipelineState.VERIFY_L2, reason="running_l2_sandbox")
                 l2_res = run_l2(_mig.base_repo, wt, envs, spec, plan, orch.run_dir)
 
         orch.write_artifact("l2_result.json", l2_res.model_dump(mode="json"))
         if l2_res.status not in ("L2_PASS", "STALE_MOCK_RESOLVED", "BASE_BROKEN"):
             orch.abort_fail_closed(f"L2 verification failed ({l2_res.status})")
-            raise typer.Exit(code=1)
+            return {"status": "ABORTED", "exit_code": 1}
         if l2_res.status == "STALE_MOCK_RESOLVED":
             try:
                 plan = apply_test_repair(repo, wt, plan, l2_res.repair_patches)
             except GitDeliveryError as exc:
                 orch.abort_fail_closed("L2 test repair could not be applied", details=str(exc))
-                raise typer.Exit(code=1) from exc
+                return {"status": "ABORTED", "exit_code": 1}
             repaired_files = sorted({r.file for r in l2_res.repair_patches})
             repair_ruff = check_ruff(_mig.base_repo, wt, repaired_files)
             repair_legacy = make_result(
@@ -496,7 +613,7 @@ def run(
                     "L1 static check failed after L2 test repair",
                     details=f"ruff: {repair_ruff.summary}\nlegacy: {repair_legacy.summary}",
                 )
-                raise typer.Exit(code=1)
+                return {"status": "ABORTED", "exit_code": 1}
             diff_text = worktree_diff(wt, base_sha)
 
         orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
@@ -532,7 +649,7 @@ def run(
             except LLMBudgetExhausted:
                 break
             if len(repaired_plan.patches) <= len(plan.patches):
-                continue
+                break
             new_only = repaired_plan.model_copy(
                 update={"patches": repaired_plan.patches[len(plan.patches) :]}
             )
@@ -540,6 +657,25 @@ def run(
                 commit_patch_plan(wt, new_only)
                 plan = repaired_plan
                 diff_text = worktree_diff(wt, base_sha)
+                orch.transition(PipelineState.PATCH_APPLIED, reason="repair_applied")
+                l1_re = run_l1(
+                    _mig.base_repo,
+                    wt,
+                    [p.file for p in plan.patches],
+                    spec.deterministic_codemod_rule,
+                    envs.base_python,
+                    envs.target_python,
+                )
+                orch.transition(
+                    PipelineState.VERIFY_L1,
+                    reason="post_l3_repair_l1",
+                    metadata={"ok": l1_re.ok},
+                )
+                if not l1_re.ok:
+                    orch.abort_fail_closed("L1 static check failed after L3 repair")
+                    return {"status": "ABORTED", "exit_code": 1}
+                orch.transition(PipelineState.VERIFY_L2, reason="post_l3_repair_l2")
+                orch.transition(PipelineState.VERIFY_L3, reason="running_l3_contract")
                 l3_res = run_l3(
                     spec=spec,
                     plan=plan,
@@ -552,6 +688,23 @@ def run(
             l3_res = l3_res.model_copy(
                 update={"warnings": [*l3_res.warnings, *recorder_warnings]}
             )
+        if bump_deps:
+            deps_ok, dep_errors = verify_dependency_manifests(
+                patched_repo=wt,
+                spec=spec,
+                target_sdk_resolved=envs.target_sdk_resolved,
+            )
+            if not deps_ok:
+                from patchwright.verify.l3.common import make_check
+
+                l3_res = l3_res.model_copy(
+                    update={
+                        "checks": [
+                            *l3_res.checks,
+                            *[make_check(f"deps:{i}", msg) for i, msg in enumerate(dep_errors)],
+                        ]
+                    }
+                )
         orch.write_artifact("l3_result.json", l3_res.model_dump(mode="json"))
         report = build_verification_report(
             base_sdk_resolved=envs.base_sdk_resolved,
@@ -585,8 +738,10 @@ def run(
                 status="GUIDED_ISSUE_DOWNGRADE",
                 summary=f"L3 blocked Auto-PR for {spec.spec_id}; Guided Issue written.",
             )
-            typer.echo(f"L3 blocked Auto-PR; Guided Issue written to {orch.run_dir / 'issue_body.md'}")
-            return
+            typer.echo(
+                f"L3 blocked Auto-PR; Guided Issue written to {orch.run_dir / 'issue_body.md'}"
+            )
+            return {"status": "GUIDED_ISSUE", "exit_code": 0}
 
         is_draft = report.verdict == "PASS_DRAFT_ONLY"
         orch.transition(
@@ -614,6 +769,7 @@ def run(
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
         )
         typer.echo(f"Full dry-run verified ({report.verdict}): artifacts at {orch.run_dir}")
+        return {"status": report.verdict, "exit_code": 0}
 
 
 def apply_test_repair(

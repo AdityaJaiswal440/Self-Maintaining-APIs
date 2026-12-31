@@ -242,6 +242,8 @@ def _scan_occurrences(rel_file: str, scopes: FileScopes, spec: ChangeSpec) -> li
 
 
 def _line_map_for(plan: PatchPlan, rel_file: str, patched_text: str) -> LineMap | None:
+    if not rel_file.endswith((".py", ".pyi")):
+        return None
     patches = [p for p in plan.patches if p.file == rel_file and p.role != PatchRole.TEST_MOCK]
     if len(patches) != 1:
         return None
