@@ -1,0 +1,143 @@
+name: "Patchwright Self-Maintaining APIs"
+description: "Deterministic-first, Docker-verified automated Python SDK/API migrations with Fail-Closed L1/L2/L3 verification."
+author: "Patchwright"
+
+branding:
+  icon: "git-pull-request"
+  color: "blue"
+
+inputs:
+  repo:
+    description: "Path to target git repository (host-visible under runner workspace)."
+    required: false
+    default: "."
+  registry:
+    description: "Path or allowlisted HTTPS URL to ChangeSpec registry index.json."
+    required: false
+    default: ""
+  specs:
+    description: "Comma-separated ChangeSpec IDs (leave empty to scan all)."
+    required: false
+    default: ""
+  include-optional:
+    description: "Emit aggregated digest issue for optional_feature specs."
+    required: false
+    default: "false"
+  dry-run:
+    description: "Render PR/Issue artifacts locally without pushing branches or calling GitHub API."
+    required: false
+    default: "false"
+  full-verify:
+    description: "Run dual-venv L1 + Docker L2 sandbox + L3 contract verification."
+    required: false
+    default: "true"
+  bump-deps:
+    description: "Update outdated SDK pins in requirements*.txt and pyproject.toml."
+    required: false
+    default: "true"
+  airgap:
+    description: "Refuse non-loopback LLM endpoints and remote bundle loads."
+    required: false
+    default: "false"
+  strict:
+    description: "Require Ed25519 signatures on ChangeSpec bundles."
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token with contents:write, pull-requests:write, issues:write."
+    required: false
+    default: "${{ github.token }}"
+  base-branch:
+    description: "Target PR base branch (defaults to checked-out branch)."
+    required: false
+    default: ""
+  runs-dir:
+    description: "Directory for immutable Patchwright run artifacts."
+    required: false
+    default: ".patchwright/runs"
+  llm-tier:
+    description: "LLM tier (local | free_cloud | frontier)."
+    required: false
+    default: "free_cloud"
+  llm-model:
+    description: "Model identifier for Tier-B fallback (optional)."
+    required: false
+    default: ""
+  llm-base-url:
+    description: "Optional OpenAI-compatible LLM base URL."
+    required: false
+    default: ""
+  llm-api-key:
+    description: "Optional LLM API key."
+    required: false
+    default: ""
+  llm-rpm:
+    description: "Requests per minute cap for cloud LLM tier."
+    required: false
+    default: "5"
+
+outputs:
+  runs-dir:
+    description: "Directory containing Patchwright run artifacts."
+    value: "${{ inputs.runs-dir }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v5
+      with:
+        enable-cache: true
+
+    - name: Install Python 3.11 & Patchwright dependencies
+      shell: bash
+      run: |
+        uv python install 3.11
+        uv sync --project "${{ github.action_path }}" --locked --no-dev
+
+    - name: Build L2 sandbox image on runner host
+      shell: bash
+      run: |
+        if ! docker image inspect patchwright-sandbox:1 >/dev/null 2>&1; then
+          docker build -t patchwright-sandbox:1 \
+            -f "${{ github.action_path }}/src/patchwright/verify/sandbox.Dockerfile" \
+            "${{ github.action_path }}/src/patchwright/verify"
+        fi
+
+    - name: Run Patchwright
+      shell: bash
+      env:
+        GITHUB_TOKEN: "${{ inputs.github-token }}"
+        LLM_TIER: "${{ inputs.llm-tier }}"
+        LLM_MODEL: "${{ inputs.llm-model }}"
+        LLM_BASE_URL: "${{ inputs.llm-base-url }}"
+        LLM_API_KEY: "${{ inputs.llm-api-key }}"
+        LLM_RPM: "${{ inputs.llm-rpm }}"
+        PW_REPO: "${{ inputs.repo }}"
+        PW_REGISTRY: "${{ inputs.registry }}"
+        PW_SPECS: "${{ inputs.specs }}"
+        PW_INCLUDE_OPTIONAL: "${{ inputs.include-optional }}"
+        PW_DRY_RUN: "${{ inputs.dry-run }}"
+        PW_FULL_VERIFY: "${{ inputs.full-verify }}"
+        PW_BUMP_DEPS: "${{ inputs.bump-deps }}"
+        PW_AIRGAP: "${{ inputs.airgap }}"
+        PW_STRICT: "${{ inputs.strict }}"
+        PW_BASE_BRANCH: "${{ inputs.base-branch }}"
+        PW_RUNS_DIR: "${{ inputs.runs-dir }}"
+        PW_ACTION_PATH: "${{ github.action_path }}"
+      run: |
+        ARGS=(
+          --repo "$PW_REPO"
+          --registry "${PW_REGISTRY:-$PW_ACTION_PATH/registry/index.json}"
+          --runs-dir "$PW_RUNS_DIR"
+        )
+        [ -n "$PW_SPECS" ] && ARGS+=(--specs "$PW_SPECS")
+        [ -n "$PW_BASE_BRANCH" ] && ARGS+=(--base-branch "$PW_BASE_BRANCH")
+        [ "$PW_INCLUDE_OPTIONAL" = "true" ] && ARGS+=(--include-optional)
+        [ "$PW_DRY_RUN" = "true" ] && ARGS+=(--dry-run)
+        [ "$PW_FULL_VERIFY" = "true" ] && ARGS+=(--full-verify)
+        [ "$PW_BUMP_DEPS" = "false" ] && ARGS+=(--no-bump-deps)
+        [ "$PW_AIRGAP" = "true" ] && ARGS+=(--airgap)
+        [ "$PW_STRICT" = "true" ] && ARGS+=(--strict)
+
+        uv run --project "$PW_ACTION_PATH" patchwright run "${ARGS[@]}"

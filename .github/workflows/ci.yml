@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.11 & sync dependencies
+        run: |
+          uv python install 3.11
+          uv sync --locked
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests evals
+
+      - name: Type-check with Pyright
+        run: uv run pyright src
+
+      - name: Verify unit tests (non-Docker & offline delivery/LLM/tier-A)
+        run: |
+          uv run pytest \
+            tests/test_schemas.py \
+            tests/test_registry.py \
+            tests/test_scoping.py \
+            tests/test_discovery.py \
+            tests/test_blast_radius.py \
+            tests/test_o04_guard.py \
+            tests/test_llm_gateway.py \
+            tests/test_tier_b_guardrails.py \
+            tests/test_eval_hook.py \
+            tests/test_patch_tier_a.py \
+            tests/test_deps_manifest.py \
+            tests/test_cli_smoke.py \
+            tests/test_cli_multispec.py \
+            tests/test_github_delivery.py \
+            tests/test_live_sandbox.py \
+            tests/test_recorder_httpx_async.py \
+            tests/test_orchestrator.py \
+            tests/test_delivery_git_ops.py
+
+  sandbox-and-e2e:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.11 & sync dependencies
+        run: |
+          uv python install 3.11
+          uv sync --locked
+
+      - name: Build L2 sandbox image
+        run: |
+          docker build -t patchwright-sandbox:1 \
+            -f src/patchwright/verify/sandbox.Dockerfile \
+            src/patchwright/verify
+
+      - name: Run Docker sandbox & E2E verification tests
+        run: |
+          uv run pytest \
+            tests/test_docker_sandbox.py \
+            tests/test_recorder_health.py \
+            tests/test_cli_full_verify_e2e.py \
+            tests/test_cli_l2_repair.py
+
+      - name: Publish sandbox image to GHCR on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag patchwright-sandbox:1 "ghcr.io/${OWNER_LOWER}/patchwright-sandbox:1"
+          docker push "ghcr.io/${OWNER_LOWER}/patchwright-sandbox:1"

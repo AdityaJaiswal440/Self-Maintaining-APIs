@@ -1,0 +1,53 @@
+name: Self-Maintain APIs
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Weekly Monday 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      specs:
+        description: "Optional comma-separated ChangeSpec IDs"
+        required: false
+        default: ""
+      dry_run:
+        description: "Render artifacts without opening PRs/Issues"
+        required: false
+        type: boolean
+        default: true
+
+# Least-privilege token per ARCHITECTURE.md Section 9.3 (never pull_request_target)
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  patchwright:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Patchwright
+        uses: ./
+        with:
+          repo: "."
+          specs: "${{ inputs.specs || '' }}"
+          dry-run: "${{ inputs.dry_run != false }}"
+          full-verify: "true"
+          github-token: "${{ github.token }}"
+          llm-tier: "free_cloud"
+          llm-model: "${{ vars.LLM_MODEL || '' }}"
+          llm-api-key: "${{ secrets.LLM_API_KEY || '' }}"
+          llm-rpm: "5"
+          runs-dir: ".patchwright/runs"
+
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patchwright-runs
+          path: .patchwright/runs
+          if-no-files-found: ignore
