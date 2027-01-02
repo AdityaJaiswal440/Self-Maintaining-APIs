@@ -69,14 +69,21 @@ jobs:
           uv python install 3.11
           uv sync --locked
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build L2 sandbox image
-        run: |
-          docker build \
-            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
-            --label "org.opencontainers.image.description=Patchwright isolated L2 verification sandbox" \
-            -t patchwright-sandbox:1 \
-            -f src/patchwright/verify/sandbox.Dockerfile \
-            src/patchwright/verify
+        uses: docker/build-push-action@v6
+        with:
+          context: src/patchwright/verify
+          file: src/patchwright/verify/sandbox.Dockerfile
+          load: true
+          provenance: false
+          sbom: false
+          tags: patchwright-sandbox:1
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=Patchwright isolated L2 verification sandbox
 
       - name: Run Docker sandbox & E2E verification tests
         run: |
@@ -86,10 +93,32 @@ jobs:
             tests/test_cli_full_verify_e2e.py \
             tests/test_cli_l2_repair.py
 
-      - name: Publish sandbox image to GHCR on main
+      - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase GHCR image reference
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: ghcr-meta
         run: |
           REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker tag patchwright-sandbox:1 "ghcr.io/${REPO_LOWER}/patchwright-sandbox:1"
-          docker push "ghcr.io/${REPO_LOWER}/patchwright-sandbox:1"
+          echo "image=ghcr.io/${REPO_LOWER}:sandbox-1" >> "$GITHUB_OUTPUT"
+          echo "source_url=${{ github.server_url }}/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish sandbox image to GHCR on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: src/patchwright/verify
+          file: src/patchwright/verify/sandbox.Dockerfile
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.ghcr-meta.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=${{ steps.ghcr-meta.outputs.source_url }}
+            org.opencontainers.image.description=Patchwright isolated L2 verification sandbox
