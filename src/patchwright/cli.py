@@ -1,8 +1,13 @@
 """Typer CLI entrypoint for Patchwright."""
 
+import json
+import os
+import shutil
+import subprocess
 import sys
+import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypedDict
 
 import typer
 
@@ -10,9 +15,11 @@ from patchwright import __version__
 from patchwright.blast import build_migration_scaffold, classify_blast_radius
 from patchwright.delivery import (
     GitDeliveryError,
+    GitHubDeliveryClient,
     apply_patch_plan,
     commit_patch_plan,
     compute_idempotency_key,
+    parse_github_repo_slug,
     render_digest_issue_body,
     render_guided_issue_body,
     render_pr_body,
@@ -55,6 +62,7 @@ from patchwright.verify.l1_static import check_ruff, legacy_symbol_findings, mak
 from patchwright.verify.l2 import run_l2
 from patchwright.verify.l3 import (
     RecorderError,
+    build_live_sandbox_runner,
     build_verification_report,
     leftover_checks,
     run_l3,
@@ -75,6 +83,11 @@ app.add_typer(bench_app, name="bench")
 
 
 EVALS_FILE = ".patchwright/evals.yaml"
+
+
+class _SpecRunOutcome(TypedDict):
+    status: str
+    exit_code: int
 EVALS_NOT_RUN = (
     f"`{EVALS_FILE}` exists, but its evals were not run, because Patchwright cannot run evals yet. "
     "Run them with the old and the new model before you change it"
@@ -148,28 +161,54 @@ def run(
             help="Update outdated SDK version pins in requirements*.txt and pyproject.toml.",
         ),
     ] = True,
+    repo_slug: Annotated[
+        str,
+        typer.Option("--repo-slug", help="GitHub owner/repo slug (inferred from origin if omitted)."),
+    ] = "",
+    base_branch: Annotated[
+        str,
+        typer.Option("--base-branch", help="Target PR base branch (defaults to checked-out branch)."),
+    ] = "",
+    stripe_test_key: Annotated[
+        str,
+        typer.Option(
+            "--stripe-test-key",
+            help="Opt-in Stripe test-mode key (sk_test_...) for isolated live L3 probe.",
+        ),
+    ] = "",
+    openai_dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--openai-dry-run",
+            help="Opt-in 1-token OpenAI live L3 probe using OPENAI_DRY_RUN_KEY.",
+        ),
+    ] = False,
 ) -> None:
     """Execute the Patchwright migration pipeline."""
-    if not dry_run:
-        typer.secho(
-            "Live GitHub PR delivery arrives in Phase 5; pass --dry-run for local verified artifacts.",
-            fg=typer.colors.YELLOW,
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
     orch = RunOrchestrator(runs_root=runs_dir)
+    openai_dry_key = os.environ.get("OPENAI_DRY_RUN_KEY", "").strip() if openai_dry_run else ""
     try:
-        head_sha, _branch = ensure_clean_git_repo(repo)
+        head_sha, checked_out_branch = ensure_clean_git_repo(repo)
+        target_base_branch = base_branch.strip() or checked_out_branch
+        gh_client = None if dry_run else _create_github_client(repo, repo_slug.strip() or None)
+        if stripe_test_key:
+            from patchwright.verify.l3 import validate_stripe_test_key
+
+            validate_stripe_test_key(stripe_test_key)
+        if openai_dry_run and not openai_dry_key:
+            raise PatchwrightError("--openai-dry-run requires OPENAI_DRY_RUN_KEY in environment.")
         spec_ids = [s.strip() for s in specs.split(",") if s.strip()] or None
         pub_bytes = public_key.read_bytes() if public_key else None
         loaded_specs = load_specs_from_registry(
             registry, spec_ids=spec_ids, public_key_pem=pub_bytes, strict=strict
         )
-    except PatchwrightError as exc:
+    except (PatchwrightError, ValueError) as exc:
         orch.abort_fail_closed(str(exc))
         typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=exc.exit_code) from exc
+        code = exc.exit_code if isinstance(exc, PatchwrightError) else 1
+        raise typer.Exit(code=code) from exc
+
+    effective_full_verify = full_verify or (not dry_run)
 
     orch.transition(
         PipelineState.CHANGESPEC_LOADED,
@@ -194,10 +233,17 @@ def run(
             optional_specs=optional_applicable, idem_key=idem_opt
         )
         orch.write_artifact("digest_body.md", digest_md)
+        if gh_client is not None:
+            digest_outcome = gh_client.deliver_digest_issue(
+                title="patchwright: optional updates",
+                body=digest_md,
+                idem_key=idem_opt,
+            )
+            orch.write_artifact("digest_delivery.json", digest_outcome.model_dump(mode="json"))
         if not mandatory_specs:
             orch.transition(PipelineState.DIGEST_ISSUE, reason="optional_digest_only")
             orch.emit_report(status="DIGEST_ISSUE", summary="Rendered optional feature digest")
-            typer.echo(f"Dry-run digest written to {orch.run_dir / 'digest_body.md'}")
+            typer.echo(f"Digest written to {orch.run_dir / 'digest_body.md'}")
             return
 
     if not mandatory_specs:
@@ -216,14 +262,18 @@ def run(
             orch=orch,
             repo=repo,
             head_sha=head_sha,
+            target_base_branch=target_base_branch,
             spec=spec,
             decision=decision,
             adapter=adapter,
-            full_verify=full_verify,
+            full_verify=effective_full_verify,
             bump_deps=bump_deps,
+            gh_client=gh_client,
+            stripe_test_key=stripe_test_key or None,
+            openai_dry_run_key=openai_dry_key or None,
         )
         if outcome["exit_code"] != 0:
-            raise typer.Exit(code=int(outcome["exit_code"]))
+            raise typer.Exit(code=outcome["exit_code"])
         return
 
     # Multiple applicable mandatory specs: run each in isolation and summarize cleanly.
@@ -241,11 +291,15 @@ def run(
             orch=sub_orch,
             repo=repo,
             head_sha=head_sha,
+            target_base_branch=target_base_branch,
             spec=spec,
             decision=decision,
             adapter=adapter,
-            full_verify=full_verify,
+            full_verify=effective_full_verify,
             bump_deps=bump_deps,
+            gh_client=gh_client,
+            stripe_test_key=stripe_test_key or None,
+            openai_dry_run_key=openai_dry_key or None,
         )
         spec_outcomes.append(
             {
@@ -279,13 +333,27 @@ def _execute_single_spec(
     orch: RunOrchestrator,
     repo: Path,
     head_sha: str,
+    target_base_branch: str,
     spec: ChangeSpec,
     decision: ScopingDecision,
     adapter: PythonAdapter,
     full_verify: bool,
     bump_deps: bool,
-) -> dict[str, object]:
+    gh_client: GitHubDeliveryClient | None = None,
+    stripe_test_key: str | None = None,
+    openai_dry_run_key: str | None = None,
+) -> _SpecRunOutcome:
     """Execute discovery, blast-radius gating, patch synthesis, and verification for one spec."""
+    orch.write_artifact("spec.json", spec.model_dump(mode="json"))
+    orch.write_artifact(
+        "run_meta.json",
+        {
+            "repo": str(repo.resolve()),
+            "base_sha": head_sha,
+            "base_branch": target_base_branch,
+            "spec_id": spec.spec_id,
+        },
+    )
     discovery = adapter.discover(repo, [spec])
     orch.write_artifact("callsites.json", discovery.model_dump(mode="json"))
 
@@ -339,7 +407,7 @@ def _execute_single_spec(
     if reasons:
         reason = " ".join(reasons)
         orch.transition(PipelineState.GUIDED_ISSUE, reason=reason)
-        idem = compute_idempotency_key(repo_sha=head_sha, spec=spec, config={"dry_run": True})
+        idem = compute_idempotency_key(repo_sha=head_sha, spec=spec, config={"dry_run": gh_client is None})
         issue_md = render_guided_issue_body(
             spec=spec,
             reason=reason,
@@ -354,6 +422,14 @@ def _execute_single_spec(
             ],
         )
         orch.write_artifact("issue_body.md", issue_md)
+        if gh_client is not None:
+            _deliver_issue_safely(
+                orch=orch,
+                gh_client=gh_client,
+                spec=spec,
+                issue_md=issue_md,
+                idem=idem,
+            )
         orch.emit_report(
             status="GUIDED_ISSUE",
             summary=f"Auto-PR suppressed ({decided_by}); Guided Issue emitted.",
@@ -385,6 +461,7 @@ def _execute_single_spec(
     if bump_deps:
         plan = update_dependency_manifests(repo_root=repo, spec=spec, plan=plan)
 
+    orch.write_artifact("plan.json", plan.model_dump(mode="json"))
     orch.transition(
         PipelineState.PATCH_PLAN_BUILT,
         reason="tier_a_plan_ready",
@@ -398,7 +475,9 @@ def _execute_single_spec(
         orch.transition(PipelineState.PATCH_APPLIED, reason="applied_in_worktree")
 
         changed_py = [p.file for p in plan.patches if p.file.endswith((".py", ".pyi"))]
-        idem = compute_idempotency_key(repo_sha=base_sha, spec=spec, config={"dry_run": True})
+        idem = compute_idempotency_key(
+            repo_sha=base_sha, spec=spec, config={"dry_run": gh_client is None}
+        )
         detected_ver = (
             (
                 decision.matched_sdk.resolved_version
@@ -557,7 +636,7 @@ def _execute_single_spec(
                     plan=plan,
                     residual_sites=matched_sites,
                     gateway=gateway,
-                    failure_feedback=f"L2 {l2_res.status}: {l2_res.summary}"[:3000],
+                    failure_feedback=f"L2 {l2_res.status}: {l2_res.patched_tests.summary}"[:3000],
                     rejected_dir=orch.run_dir / "rejected_patches",
                 )
             except LLMBudgetExhausted:
@@ -620,12 +699,19 @@ def _execute_single_spec(
         recorded, recorder_warnings = collect_recorded_requests(wt, orch.run_dir)
         for warning in recorder_warnings:
             typer.echo(f"WARNING: {warning}", err=True)
+        sb_venv = orch.run_dir / "target-sandbox-venv"
+        live_runner = build_live_sandbox_runner(
+            stripe_test_key=stripe_test_key,
+            openai_dry_run_key=openai_dry_run_key,
+            target_venv=sb_venv if sb_venv.is_dir() else envs.target_python.parent.parent,
+        )
         l3_res = run_l3(
             spec=spec,
             plan=plan,
             patched_repo=wt,
             target_python=envs.target_python,
             recorded_requests=recorded,
+            sandbox_live_runner=live_runner,
         )
         while not l3_res.ok and gateway is not None and repair_attempts < 3:
             repair_attempts += 1
@@ -682,7 +768,10 @@ def _execute_single_spec(
                     patched_repo=wt,
                     target_python=envs.target_python,
                     recorded_requests=recorded,
+                    sandbox_live_runner=live_runner,
                 )
+
+        orch.write_artifact("plan.json", plan.model_dump(mode="json"))
 
         if recorder_warnings:
             l3_res = l3_res.model_copy(
@@ -734,6 +823,14 @@ def _execute_single_spec(
                 ],
             )
             orch.write_artifact("issue_body.md", issue_md)
+            if gh_client is not None:
+                _deliver_issue_safely(
+                    orch=orch,
+                    gh_client=gh_client,
+                    spec=spec,
+                    issue_md=issue_md,
+                    idem=idem,
+                )
             orch.emit_report(
                 status="GUIDED_ISSUE_DOWNGRADE",
                 summary=f"L3 blocked Auto-PR for {spec.spec_id}; Guided Issue written.",
@@ -764,6 +861,33 @@ def _execute_single_spec(
         )
         orch.write_artifact("diff.patch", diff_text)
         orch.write_artifact("pr_body.md", pr_md)
+        if gh_client is not None:
+            pr_title = f"Patchwright: migrate {spec.spec_id}" + (" [DRAFT]" if is_draft else "")
+            try:
+                delivery = gh_client.deliver_pr(
+                    repo_root=repo,
+                    branch=branch,
+                    base_branch=target_base_branch,
+                    spec_id=spec.spec_id,
+                    title=pr_title,
+                    body=pr_md,
+                    idem_key=idem,
+                    draft=is_draft,
+                )
+                orch.write_artifact("delivery.json", delivery.model_dump(mode="json"))
+                typer.echo(
+                    f"GitHub PR {delivery.action} (#{delivery.number}): {delivery.url}"
+                )
+            except GitDeliveryError as exc:
+                orch.write_artifact(
+                    "delivery.json",
+                    {"kind": "pr", "action": "failed", "branch": branch, "error": str(exc)},
+                )
+                typer.secho(
+                    f"GitHub delivery failed (local branch `{branch}` & pr_body.md preserved): {exc}",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
         orch.emit_report(
             status=report.verdict,
             summary=f"Branch {branch} verified ({report.verdict}); dry-run artifacts ready.",
@@ -795,6 +919,47 @@ def apply_test_repair(
                 replaced_test_mock_files.add(patch.file)
     extra_repairs = [r for r in repairs if r.file not in replaced_test_mock_files]
     return plan.model_copy(update={"patches": [*patches, *extra_repairs]})
+
+
+def _create_github_client(repo: Path, repo_slug: str | None) -> GitHubDeliveryClient:
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        raise GitDeliveryError(
+            "GITHUB_TOKEN is required for live delivery (pass --dry-run to render locally)."
+        )
+    slug = repo_slug or parse_github_repo_slug(repo)
+    if not slug:
+        raise GitDeliveryError(
+            "Could not infer owner/repo from git origin; pass --repo-slug or set GITHUB_REPOSITORY."
+        )
+    return GitHubDeliveryClient(token=token, repo_slug=slug)
+
+
+def _deliver_issue_safely(
+    *,
+    orch: RunOrchestrator,
+    gh_client: GitHubDeliveryClient,
+    spec: ChangeSpec,
+    issue_md: str,
+    idem: str,
+) -> None:
+    try:
+        delivery = gh_client.deliver_guided_issue(
+            spec_id=spec.spec_id,
+            title=f"Patchwright: manual migration required ({spec.spec_id})",
+            body=issue_md,
+            idem_key=idem,
+        )
+        orch.write_artifact("delivery.json", delivery.model_dump(mode="json"))
+        typer.echo(
+            f"GitHub Guided Issue {delivery.action} (#{delivery.number}): {delivery.url}"
+        )
+    except GitDeliveryError as exc:
+        orch.write_artifact(
+            "delivery.json",
+            {"kind": "guided_issue", "action": "failed", "spec_id": spec.spec_id, "error": str(exc)},
+        )
+        typer.secho(f"GitHub issue delivery failed: {exc}", fg=typer.colors.YELLOW, err=True)
 
 
 def _optional_llm_gateway(run_dir: Path) -> LLMGateway | None:
@@ -921,10 +1086,159 @@ def apply(
 @app.command()
 def verify(
     run_id: Annotated[str, typer.Option("--run", help="Run ID to verify locally.")],
+    runs_dir: Annotated[
+        Path, typer.Option("--runs-dir", help="Root runs directory containing run_id.")
+    ] = Path("runs"),
+    repo: Annotated[
+        Path | None, typer.Option("--repo", help="Optional override path to target git repository.")
+    ] = None,
+    stripe_test_key: Annotated[
+        str,
+        typer.Option(
+            "--stripe-test-key",
+            help="Opt-in Stripe test-mode key (sk_test_...) for isolated live L3 probe.",
+        ),
+    ] = "",
+    openai_dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--openai-dry-run",
+            help="Opt-in 1-token OpenAI live L3 probe using OPENAI_DRY_RUN_KEY.",
+        ),
+    ] = False,
 ) -> None:
-    """Re-run L1/L2/L3 verification for an existing run artifact."""
-    typer.echo(f"Patchwright verify not yet implemented (run_id={run_id}).")
-    raise typer.Exit(code=1)
+    """Re-run L1/L2/L3 verification deterministically against saved run artifacts."""
+    run_dir = runs_dir / run_id
+    if not run_dir.is_dir():
+        typer.secho(f"Run directory not found: {run_dir}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    openai_dry_key = os.environ.get("OPENAI_DRY_RUN_KEY", "").strip() if openai_dry_run else ""
+    if stripe_test_key:
+        from patchwright.verify.l3 import validate_stripe_test_key
+
+        try:
+            validate_stripe_test_key(stripe_test_key)
+        except ValueError as exc:
+            typer.secho(f"Error: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from exc
+    if openai_dry_run and not openai_dry_key:
+        typer.secho(
+            "Error: --openai-dry-run requires OPENAI_DRY_RUN_KEY in environment.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    summary_file = run_dir / "specs_summary.json"
+    if summary_file.is_file():
+        summary_rows = json.loads(summary_file.read_text(encoding="utf-8"))
+        target_dirs = [Path(row["run_dir"]) for row in summary_rows if Path(row["run_dir"]).is_dir()]
+    else:
+        target_dirs = [run_dir]
+
+    all_ok = True
+    for item_dir in target_dirs:
+        spec_file = item_dir / "spec.json"
+        plan_file = item_dir / "plan.json"
+        meta_file = item_dir / "run_meta.json"
+        if not (spec_file.is_file() and plan_file.is_file() and meta_file.is_file()):
+            typer.echo(f"Skipping {item_dir.name}: missing spec.json/plan.json/run_meta.json")
+            continue
+        spec_obj = ChangeSpec.model_validate_json(spec_file.read_text(encoding="utf-8"))
+        plan_obj = PatchPlan.model_validate_json(plan_file.read_text(encoding="utf-8"))
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        target_repo = (repo or Path(meta["repo"])).resolve()
+        base_sha = str(meta["base_sha"])
+
+        wt_root = target_repo / ".patchwright" / "verify_wt"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        wt = wt_root / f"{item_dir.name}-{uuid.uuid4().hex[:8]}"
+        add_proc = subprocess.run(
+            ["git", "-C", str(target_repo), "worktree", "add", "--detach", str(wt), base_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add_proc.returncode != 0:
+            typer.secho(
+                f"git worktree add failed for {spec_obj.spec_id}: {add_proc.stderr.strip()}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            all_ok = False
+            continue
+        try:
+            apply_patch_plan(wt, plan_obj)
+            envs = prepare_environments(target_repo, item_dir, spec_obj)
+            l1_res = run_l1(
+                target_repo,
+                wt,
+                [p.file for p in plan_obj.patches],
+                spec_obj.deterministic_codemod_rule,
+                envs.base_python,
+                envs.target_python,
+            )
+            l2_res = run_l2(target_repo, wt, envs, spec_obj, plan_obj, item_dir) if l1_res.ok else None
+            if l2_res is not None and l2_res.status == "STALE_MOCK_RESOLVED":
+                repair_sub = plan_obj.model_copy(update={"patches": l2_res.repair_patches})
+                apply_patch_plan(wt, repair_sub)
+            recorded, rec_warnings = (
+                collect_recorded_requests(wt, item_dir) if l2_res is not None else ([], [])
+            )
+            sb_venv = item_dir / "target-sandbox-venv"
+            live_runner = build_live_sandbox_runner(
+                stripe_test_key=stripe_test_key or None,
+                openai_dry_run_key=openai_dry_key or None,
+                target_venv=sb_venv if sb_venv.is_dir() else envs.target_python.parent.parent,
+            )
+            l3_res = (
+                run_l3(
+                    spec=spec_obj,
+                    plan=plan_obj,
+                    patched_repo=wt,
+                    target_python=envs.target_python,
+                    recorded_requests=recorded,
+                    sandbox_live_runner=live_runner,
+                )
+                if l1_res.ok
+                else None
+            )
+            if l3_res is not None and rec_warnings:
+                l3_res = l3_res.model_copy(
+                    update={"warnings": [*l3_res.warnings, *rec_warnings]}
+                )
+            report = build_verification_report(
+                base_sdk_resolved=envs.base_sdk_resolved,
+                target_sdk_resolved=envs.target_sdk_resolved,
+                l1_ruff=l1_res.ruff,
+                l1_types=l1_res.types,
+                l2=l2_res,
+                l3=l3_res,
+                nondeterminism_eval=eval_hook_for(spec_obj, repo_root=target_repo),
+            )
+            (item_dir / "recheck_report.json").write_text(
+                json.dumps(report.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8"
+            )
+            typer.echo(f"[{spec_obj.spec_id}] verdict={report.verdict}")
+            if report.verdict == "FAIL_CLOSED":
+                all_ok = False
+        finally:
+            subprocess.run(
+                ["git", "-C", str(target_repo), "worktree", "remove", "--force", str(wt)],
+                capture_output=True,
+                check=False,
+            )
+            if wt.exists():
+                shutil.rmtree(wt, ignore_errors=True)
+            subprocess.run(
+                ["git", "-C", str(target_repo), "worktree", "prune"],
+                capture_output=True,
+                check=False,
+            )
+
+    if not all_ok:
+        raise typer.Exit(code=1)
 
 
 @registry_app.command("build")
