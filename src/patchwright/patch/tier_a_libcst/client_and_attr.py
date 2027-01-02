@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 
 import libcst as cst
@@ -290,9 +292,9 @@ class _ClientAttrRewriter(cst.CSTTransformer):
         target_lines: set[int] | None,
         module_client_name: str,
         hoisted_key: tuple[str, cst.BaseExpression] | None = None,
-        top_key_vendors: set[str] = frozenset(),
-        attached_settings: list[tuple[str, cst.BaseExpression]] = (),
-        removed_assign_targets: set[str] = frozenset(),
+        top_key_vendors: AbstractSet[str] = frozenset(),
+        attached_settings: Sequence[tuple[str, cst.BaseExpression]] = (),
+        removed_assign_targets: AbstractSet[str] = frozenset(),
     ) -> None:
         self.attr_rules = attr_rules
         self.global_rules = global_rules

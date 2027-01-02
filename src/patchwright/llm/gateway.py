@@ -80,7 +80,7 @@ class LLMConfig:
             toml_llm = dict(data.get("llm", {}))
             toml_local = dict(toml_llm.get("local", {}))
 
-        raw_tier = os.environ.get("LLM_TIER", toml_llm.get("tier", "local")).strip().lower()
+        raw_tier = str(os.environ.get("LLM_TIER", toml_llm.get("tier") or "local")).strip().lower()
         tier: LLMTier = raw_tier if raw_tier in {"local", "free_cloud", "frontier"} else "local"  # type: ignore[assignment]
 
         base_url = os.environ.get(

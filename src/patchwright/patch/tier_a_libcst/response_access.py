@@ -47,7 +47,7 @@ def _is_none_literal(expr: cst.BaseExpression) -> bool:
     return isinstance(expr, cst.Name) and expr.value == "None"
 
 
-def _assigned_target_names(target: cst.BaseAssignTargetExpression) -> set[str]:
+def _assigned_target_names(target: cst.BaseExpression) -> set[str]:
     names: set[str] = set()
     if isinstance(target, cst.Name):
         names.add(target.value)

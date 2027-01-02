@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -79,11 +80,11 @@ def render_guided_issue_body(
     spec: ChangeSpec,
     reason: str,
     decided_by: str,
-    call_sites: list[CallSiteEvidence],
-    coupled_surfaces: list[str],
+    call_sites: Sequence[CallSiteEvidence],
+    coupled_surfaces: Sequence[str],
     idem_key: str,
     scaffold: str = "",
-    evidence_signals: list[str] | None = None,
+    evidence_signals: Sequence[str] | None = None,
 ) -> str:
     """Render the Section 6.7 Guided Issue markdown body."""
     env = _jinja_env()

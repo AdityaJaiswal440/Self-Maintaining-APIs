@@ -316,7 +316,8 @@ def build_llm_tie_breaker(gateway: LLMGateway) -> TieBreakerFn:
         user = json.dumps(
             {
                 "spec_id": spec.spec_id,
-                "summary": spec.breaking_change_summary,
+                "summary": spec.title,
+                "note": spec.blast_radius_hints.note,
                 "sites": [
                     {
                         "call_id": s.call_id,
