@@ -71,7 +71,10 @@ jobs:
 
       - name: Build L2 sandbox image
         run: |
-          docker build -t patchwright-sandbox:1 \
+          docker build \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=Patchwright isolated L2 verification sandbox" \
+            -t patchwright-sandbox:1 \
             -f src/patchwright/verify/sandbox.Dockerfile \
             src/patchwright/verify
 
@@ -86,7 +89,7 @@ jobs:
       - name: Publish sandbox image to GHCR on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker tag patchwright-sandbox:1 "ghcr.io/${OWNER_LOWER}/patchwright-sandbox:1"
-          docker push "ghcr.io/${OWNER_LOWER}/patchwright-sandbox:1"
+          docker tag patchwright-sandbox:1 "ghcr.io/${REPO_LOWER}/patchwright-sandbox:1"
+          docker push "ghcr.io/${REPO_LOWER}/patchwright-sandbox:1"

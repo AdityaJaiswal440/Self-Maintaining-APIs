@@ -23,6 +23,8 @@ def test_action_and_workflows_enforce_section_9_hardening() -> None:
     assert "pyright" in ci_text
     assert "lint-and-unit" in ci["jobs"]
     assert "sandbox-and-e2e" in ci["jobs"]
+    assert "org.opencontainers.image.source" in ci_text
+    assert "${{ github.repository }}" in ci_text
 
     sm_text = (root / ".github" / "workflows" / "self-maintain.yml").read_text(encoding="utf-8")
     sm = yaml.safe_load(sm_text)
