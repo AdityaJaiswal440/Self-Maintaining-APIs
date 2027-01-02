@@ -117,7 +117,8 @@ deterministic_codemod_rule:
     preconditions: []
     paired_test_rewrites: true
 openapi:
-  new_spec: ../_specs/openai_chat_v1.yaml
+  old_spec: ../_specs/openai_openapi_1.3.0.yaml
+  new_spec: ../_specs/openai_openapi_2.0.0.yaml
 contract_schema_delta:
   openapi_operation_id: createChatCompletion
   http_method: POST

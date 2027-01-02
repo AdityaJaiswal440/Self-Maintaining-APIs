@@ -2,12 +2,12 @@
   "entries": {
     "openai-max-completion-tokens": {
       "path": "openai/openai-max-completion-tokens.json",
-      "sha256": "2ca6bd029fff51037dd1f7d1952555c786dcedd3aa57c770aa901071f8c46f69",
+      "sha256": "daee896f5c9d0aef148e1f1e93300091c849adabb7b81fc05121d0f2749be6b6",
       "signature_b64": null
     },
     "openai-model-retire-gpt-4-0613": {
       "path": "openai/openai-model-retire-gpt-4-0613.json",
-      "sha256": "aae8ef4e56389a84d1765fcefbc8e0702c24c4389189a7d7c9ebfd8c385accbe",
+      "sha256": "110f732de49ac81b47565f433428ac2faf290dd0fee1f793c67ef01964cb0332",
       "signature_b64": null
     },
     "openai-structured-outputs-feature": {
@@ -17,7 +17,7 @@
     },
     "openai-v1-chat-completions": {
       "path": "openai/openai-v1-chat-completions.json",
-      "sha256": "ed87167c5f2bebe20a9715dfa5d015b27045fac1ece6ddd25a332e94e7ba7561",
+      "sha256": "42bf9e88b9b3f23ff3e586403aee53552b5f62286e7b17b9d3b748240ce7a4d2",
       "signature_b64": null
     },
     "stripe-api-version-pin": {
@@ -32,17 +32,17 @@
     },
     "stripe-client-migration": {
       "path": "stripe/stripe-client-migration.json",
-      "sha256": "76a9327a0f68d3c90d52eef02b02a4799822647df4e3f76dc5f09c88df307810",
+      "sha256": "812566897fe750bc074efd28242eef21911bb8dc884746b9d59463acdd8f7f00",
       "signature_b64": null
     },
     "stripe-invoice-billing-rename": {
       "path": "stripe/stripe-invoice-billing-rename.json",
-      "sha256": "0619bfc788a9b888d1ac85adb5a56c58fa9b1782fe388e0ce398c4808c9f964d",
+      "sha256": "8534acbff3d8f4241195687c06a3ed15351ee69cf1673b69524bf7650e217bbe",
       "signature_b64": null
     },
     "stripe-paymentintent-source-rename": {
       "path": "stripe/stripe-paymentintent-source-rename.json",
-      "sha256": "365c02bd9525138144ffc3ccf3c45812ccd8bd9f030693432ae4c5fdac240c1b",
+      "sha256": "2eb90199d93876094d6407004e8a325363b2014d7a3d7f4a8a9a87f304b83d65",
       "signature_b64": null
     }
   },

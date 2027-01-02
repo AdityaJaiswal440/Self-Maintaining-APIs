@@ -30,9 +30,9 @@ deterministic_codemod_rule:
     paired_test_rewrites: true
 openapi:
   old_spec: ../_specs/stripe_v2019.yaml
-  new_spec: ../_specs/stripe_v2024.yaml
+  new_spec: ../_specs/stripe_openapi_v2608.json
 contract_schema_delta:
-  openapi_operation_id: createInvoice
+  openapi_operation_id: PostInvoices
   http_method: POST
   path: /v1/invoices
   removed_request_params:

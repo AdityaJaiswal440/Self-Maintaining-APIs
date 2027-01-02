@@ -30,9 +30,9 @@ deterministic_codemod_rule:
     paired_test_rewrites: true
 openapi:
   old_spec: ../_specs/stripe_v2019.yaml
-  new_spec: ../_specs/stripe_v2024.yaml
+  new_spec: ../_specs/stripe_openapi_v2608.json
 contract_schema_delta:
-  openapi_operation_id: createPaymentIntent
+  openapi_operation_id: PostPaymentIntents
   http_method: POST
   path: /v1/payment_intents
   removed_request_params:

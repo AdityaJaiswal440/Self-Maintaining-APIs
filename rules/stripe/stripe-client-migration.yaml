@@ -40,9 +40,9 @@ deterministic_codemod_rule:
       - wrap_kwargs_in_params
     paired_test_rewrites: true
 openapi:
-  new_spec: ../_specs/stripe_v2024.yaml
+  new_spec: ../_specs/stripe_openapi_v2608.json
 contract_schema_delta:
-  openapi_operation_id: createCustomer
+  openapi_operation_id: PostCustomers
   http_method: POST
   path: /v1/customers
   removed_request_params: []

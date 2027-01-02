@@ -6,10 +6,12 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -77,6 +79,96 @@ def _flatten_schema(
     }
 
 
+def _merge_allof_schemas(node: Any) -> Any:
+    """Recursively flatten object composition ``allOf`` blocks after ``$ref`` expansion."""
+    if isinstance(node, list):
+        return [_merge_allof_schemas(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    merged_children = {k: _merge_allof_schemas(v) for k, v in node.items()}
+    all_of = merged_children.get("allOf")
+    if not isinstance(all_of, list) or not all_of:
+        return _normalize_overlapping_oneof(merged_children)
+
+    parts = [part for part in all_of if isinstance(part, dict)]
+    if len(parts) != len(all_of) or not all(
+        ("properties" in part or part.get("type") == "object" or "required" in part)
+        for part in parts
+    ):
+        return _normalize_overlapping_oneof(merged_children)
+
+    out: dict[str, Any] = {k: v for k, v in merged_children.items() if k != "allOf"}
+    props: dict[str, Any] = dict(out.get("properties") or {})
+    required: list[str] = list(out.get("required") or [])
+
+    for part in parts:
+        if "type" in part and "type" not in out:
+            out["type"] = part["type"]
+        if "description" in part and "description" not in out:
+            out["description"] = part["description"]
+        part_props = part.get("properties")
+        if isinstance(part_props, dict):
+            props.update(part_props)
+        part_req = part.get("required")
+        if isinstance(part_req, list):
+            for field_name in part_req:
+                if field_name not in required:
+                    required.append(field_name)
+        if "additionalProperties" in part and "additionalProperties" not in out:
+            out["additionalProperties"] = part["additionalProperties"]
+
+    if props:
+        out["properties"] = props
+    if required:
+        out["required"] = required
+    return _normalize_overlapping_oneof(out)
+
+
+def _normalize_overlapping_oneof(node: dict[str, Any]) -> dict[str, Any]:
+    """Convert redundant ``oneOf: [{type: T}, {type: T, enum: [...]}]`` hints into ``anyOf``.
+
+    Some upstream OpenAPI specs (e.g. ``openai/openai-openapi@2.0.0``) write ``oneOf`` for
+    extensible string enums, which strictly rejects any enum member under JSON Schema ``oneOf``.
+    """
+    one_of = node.get("oneOf")
+    if isinstance(one_of, list) and len(one_of) >= 2:
+        unconstrained_types = {
+            branch.get("type")
+            for branch in one_of
+            if isinstance(branch, dict)
+            and isinstance(branch.get("type"), str)
+            and not (set(branch.keys()) - {"type", "description", "title", "example", "default"})
+        }
+        has_overlapping_enum = any(
+            isinstance(branch, dict)
+            and branch.get("type") in unconstrained_types
+            and isinstance(branch.get("enum"), list)
+            for branch in one_of
+        )
+        if has_overlapping_enum:
+            return {("anyOf" if k == "oneOf" else k): v for k, v in node.items()}
+    return node
+
+
+def _server_base_paths(openapi_doc: dict[str, Any]) -> list[str]:
+    """Extract normalized non-empty base path prefixes from OpenAPI ``servers`` entries."""
+    servers = openapi_doc.get("servers")
+    if not isinstance(servers, list):
+        return []
+    prefixes: list[str] = []
+    for entry in servers:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        parsed_path = urlparse(url).path.rstrip("/")
+        if parsed_path and parsed_path not in prefixes:
+            prefixes.append(parsed_path)
+    return prefixes
+
+
 def extract_operation_schema(
     openapi_doc: dict[str, Any],
     *,
@@ -91,11 +183,16 @@ def extract_operation_schema(
     if not isinstance(paths, dict):
         return None
 
+    server_prefixes = _server_base_paths(openapi_doc)
     target_op: dict[str, Any] | None = None
     for candidate_path, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
-        if path is not None and candidate_path != path:
+        if (
+            path is not None
+            and candidate_path != path
+            and not any(f"{prefix}{candidate_path}" == path for prefix in server_prefixes)
+        ):
             continue
         for method_key, op_obj in path_item.items():
             if not isinstance(op_obj, dict):
@@ -121,15 +218,17 @@ def extract_operation_schema(
         if media_type in content and isinstance(content[media_type], dict):
             schema = content[media_type].get("schema")
             if isinstance(schema, dict):
-                return copy.deepcopy(schema)
+                return copy.deepcopy(_merge_allof_schemas(schema))
     return None
 
 
-def _run_oasdiff_if_available(old_spec: Path, new_spec: Path) -> tuple[str | None, dict[str, Any] | None]:
+def _run_oasdiff_if_available(
+    old_spec: Path, new_spec: Path
+) -> tuple[str | None, dict[str, Any] | list[Any] | None]:
     """
     Invoke pinned oasdiff binary when present on PATH; return (report_sha256, parsed_report).
     """
-    oasdiff_bin = shutil.which("oasdiff")
+    oasdiff_bin = os.environ.get("PATCHWRIGHT_OASDIFF_BIN") or shutil.which("oasdiff")
     if not oasdiff_bin:
         return None, None
 
@@ -150,14 +249,21 @@ def _run_oasdiff_if_available(old_spec: Path, new_spec: Path) -> tuple[str | Non
         parsed = json.loads(stdout)
     except json.JSONDecodeError:
         parsed = None
-    return report_sha, parsed if isinstance(parsed, dict) else None
+    return report_sha, parsed if isinstance(parsed, (dict, list)) else None
 
 
 def _load_openapi_file(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise RegistryIntegrityError(f"OpenAPI spec file not found: {path}")
     text = path.read_text(encoding="utf-8")
-    loaded = yaml.safe_load(text)
+    if path.suffix.lower() == ".json":
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RegistryIntegrityError(f"Invalid JSON OpenAPI spec {path}: {exc}") from exc
+    else:
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        loaded = yaml.load(text, Loader=loader)
     if not isinstance(loaded, dict):
         raise RegistryIntegrityError(f"OpenAPI spec must be a mapping: {path}")
     return loaded

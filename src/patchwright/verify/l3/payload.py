@@ -38,11 +38,23 @@ _NOT_IN_PARAMS = frozenset({"api_key", "idempotency_key", "stripe_account", "str
 def _placeholder_for_schema(prop_schema: dict[str, Any] | None) -> Any:
     if not isinstance(prop_schema, dict):
         return "placeholder"
+    if "const" in prop_schema:
+        return prop_schema["const"]
+    enum = prop_schema.get("enum")
+    if isinstance(enum, list) and enum:
+        return enum[0]
+
     ptype = prop_schema.get("type")
+    if isinstance(ptype, list):
+        non_null = [t for t in ptype if t != "null"]
+        ptype = non_null[0] if non_null else "null"
+
+    if ptype == "null":
+        return None
     if ptype == "integer":
         return max(1, int(prop_schema.get("minimum", 1)))
     if ptype == "number":
-        return 1.0
+        return max(1.0, float(prop_schema.get("minimum", 1.0)))
     if ptype == "boolean":
         return True
     if ptype == "array":
@@ -59,9 +71,28 @@ def _placeholder_for_schema(prop_schema: dict[str, Any] | None) -> Any:
                 if req_key in props and isinstance(props[req_key], dict):
                     obj[req_key] = _placeholder_for_schema(props[req_key])
         return obj
-    enum = prop_schema.get("enum")
-    if isinstance(enum, list) and enum:
-        return enum[0]
+    if ptype == "string":
+        return "placeholder"
+
+    for union_key in ("oneOf", "anyOf"):
+        branches = prop_schema.get(union_key)
+        if isinstance(branches, list) and branches:
+            non_null_branches = [
+                b for b in branches if isinstance(b, dict) and b.get("type") != "null"
+            ]
+            candidates_order = non_null_branches or [b for b in branches if isinstance(b, dict)]
+            first_candidate: Any = None
+            for idx, branch in enumerate(candidates_order):
+                candidate = _placeholder_for_schema(branch)
+                if idx == 0:
+                    first_candidate = candidate
+                try:
+                    jsonschema.validate(instance=candidate, schema=prop_schema)
+                    return candidate
+                except jsonschema.ValidationError:
+                    continue
+            return first_candidate
+
     return "placeholder"
 
 

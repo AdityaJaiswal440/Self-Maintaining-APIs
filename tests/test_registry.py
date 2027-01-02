@@ -261,3 +261,164 @@ contract_schema_delta:
     specs = load_specs_from_registry(tmp_path / "registry" / "index.json")
     assert specs[0].contract_schema_delta is not None
     assert specs[0].contract_schema_delta.oasdiff_report_sha256 is not None
+
+
+def test_oasdiff_json_list_and_json_spec_and_allof_server_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rules_dir = tmp_path / "rules"
+    specs_dir = rules_dir / "_specs"
+    vendor_dir = rules_dir / "openai"
+    specs_dir.mkdir(parents=True)
+    vendor_dir.mkdir(parents=True)
+
+    spec_json = {
+        "openapi": "3.1.0",
+        "servers": [{"url": "https://api.example.com/v1"}],
+        "paths": {
+            "/chat/completions": {
+                "post": {
+                    "operationId": "createChatCompletion",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ChatReq"}
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "BaseReq": {
+                    "type": "object",
+                    "required": ["model"],
+                    "properties": {"model": {"type": "string"}},
+                },
+                "ChatReq": {
+                    "allOf": [
+                        {"$ref": "#/components/schemas/BaseReq"},
+                        {
+                            "type": "object",
+                            "required": ["messages"],
+                            "properties": {
+                                "messages": {"type": "array"},
+                                "max_completion_tokens": {"type": "integer"},
+                            },
+                        },
+                    ]
+                },
+            }
+        },
+    }
+    (specs_dir / "old.json").write_text(json.dumps(spec_json), encoding="utf-8")
+    (specs_dir / "new.json").write_text(json.dumps(spec_json), encoding="utf-8")
+    (vendor_dir / "o.yaml").write_text(
+        """
+spec_id: openai-allof-test
+schema_version: "1"
+vendor: openai
+sdk_package: openai
+title: OpenAI allOf test
+severity: optional_feature
+affected_sdk_range: ">=1.0.0"
+target_sdk_range: ">=1.0.0"
+openapi:
+  old_spec: ../_specs/old.json
+  new_spec: ../_specs/new.json
+contract_schema_delta:
+  openapi_operation_id: createChatCompletion
+  http_method: POST
+  path: /v1/chat/completions
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/local/bin/oasdiff" if name == "oasdiff" else None
+    )
+
+    def _fake_list_run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout='[{"id": "request-property-added", "level": 1}]',
+            stderr="",
+        )
+
+    monkeypatch.setattr("subprocess.run", _fake_list_run)
+    build_registry(rules_dir=rules_dir, out_dir=tmp_path / "registry")
+    specs = load_specs_from_registry(tmp_path / "registry" / "index.json")
+    delta = specs[0].contract_schema_delta
+    assert delta is not None
+    assert delta.oasdiff_report_sha256 is not None
+    body = delta.request_body_schema
+    assert body is not None
+    assert "$ref" not in json.dumps(body)
+    assert "allOf" not in body
+    assert sorted(body["required"]) == ["messages", "model"]
+    assert "max_completion_tokens" in body["properties"]
+
+
+def test_real_upstream_compiled_bundles_in_repo_registry() -> None:
+    specs = {
+        s.spec_id: s for s in load_specs_from_registry(Path("registry/index.json"))
+    }
+    for sid, min_props, must_have in (
+        ("openai-v1-chat-completions", 12, {"model", "messages", "max_tokens"}),
+        ("openai-max-completion-tokens", 30, {"model", "messages", "max_completion_tokens"}),
+        ("stripe-invoice-billing-rename", 30, {"customer", "collection_method", "auto_advance"}),
+        ("stripe-paymentintent-source-rename", 30, {"amount", "currency", "payment_method"}),
+    ):
+        delta = specs[sid].contract_schema_delta
+        assert delta is not None, sid
+        assert delta.oasdiff_report_sha256 is not None, sid
+        body = delta.request_body_schema
+        assert body is not None, sid
+        assert "$ref" not in json.dumps(body), sid
+        props = body.get("properties", {})
+        assert len(props) >= min_props, (sid, len(props))
+        assert must_have.issubset(props.keys()), (sid, must_have - set(props.keys()))
+
+    model_schema = specs["openai-v1-chat-completions"].contract_schema_delta.request_body_schema[
+        "properties"
+    ]["model"]
+    assert "anyOf" in model_schema
+    assert "oneOf" not in model_schema
+
+
+def test_placeholder_handles_openapi_31_unions_const_and_nullable_types() -> None:
+    import jsonschema
+
+    from patchwright.verify.l3.payload import _placeholder_for_schema
+
+    nullable_int = {"type": ["integer", "null"], "minimum": 5}
+    assert _placeholder_for_schema(nullable_int) == 5
+
+    union_messages = {
+        "type": "array",
+        "items": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["role", "content"],
+                    "properties": {
+                        "role": {"const": "developer", "type": "string"},
+                        "content": {"anyOf": [{"type": "string"}, {"type": "array"}]},
+                    },
+                },
+                {
+                    "type": "object",
+                    "required": ["role", "content"],
+                    "properties": {
+                        "role": {"enum": ["user"], "type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            ]
+        },
+    }
+    generated = _placeholder_for_schema(union_messages)
+    jsonschema.validate(generated, union_messages)
+    assert generated == [{"role": "developer", "content": "placeholder"}]
